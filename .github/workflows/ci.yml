@@ -5,8 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   unit-tests:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -14,28 +18,44 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install Neovim (Linux)
+      - name: Install Neovim v0.13.0 (Linux)
         if: runner.os == 'Linux'
         run: |
-          curl -sSL https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz | tar -xz -C /tmp
-          echo "/tmp/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz" \
+            -o "$RUNNER_TEMP/nvim.tar.gz"
+          echo "c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0  $RUNNER_TEMP/nvim.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/nvim"
+          tar -xzf "$RUNNER_TEMP/nvim.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/nvim"
+          echo "$RUNNER_TEMP/nvim/bin" >> "$GITHUB_PATH"
 
-      - name: Install Neovim (macOS)
+      - name: Install Neovim v0.13.0 (macOS)
         if: runner.os == 'macOS'
-        run: brew install neovim
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-macos-arm64.tar.gz" \
+            -o "$RUNNER_TEMP/nvim.tar.gz"
+          echo "e7370c530d093f0e3091fb49a0251f541bfa2dcadc09f39acc78521e0f011c47  $RUNNER_TEMP/nvim.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/nvim"
+          tar -xzf "$RUNNER_TEMP/nvim.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/nvim"
+          echo "$RUNNER_TEMP/nvim/bin" >> "$GITHUB_PATH"
 
       - name: Verify versions and manifest
         run: |
           nvim --version
           python3 --version
-          python3 -c "import tomllib; data = tomllib.load(open('herdr-plugin.toml', 'rb')); assert data['id'] == 'tablerase.herdr-nvim-session'"
+          python3 -I -c "import tomllib; data = tomllib.load(open('herdr-plugin.toml', 'rb')); assert data['id'] == 'tablerase.herdr-nvim-session'"
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -p 'test_*_unit.py' -v

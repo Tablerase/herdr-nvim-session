@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/uninstall.py."""
+"""Unit and security regression tests for scripts/uninstall.py."""
 
 import contextlib
 import io
@@ -27,24 +27,31 @@ class TestDetectHerdrPluginMode(unittest.TestCase):
             "1 plugin installed:\n"
             "- tablerase.herdr-nvim-session (herdr-nvim-session) enabled [local:/home/user/herdr-nvim-session]\n"
         )
+        other_out = (
+            "1 plugin installed:\n"
+            "- someone.tablerase.herdr-nvim-session-fork (fork) enabled [github:foo/bar]\n"
+        )
         empty_out = "No plugins installed.\n"
 
         with mock.patch("shutil.which", return_value="/usr/bin/herdr"):
             with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, github_out, "")):
-                self.assertEqual(uninstall.detect_herdr_plugin_mode(), "github")
+                self.assertEqual(uninstall.detect_herdr_plugin_mode("herdr"), "github")
 
             with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, local_out, "")):
-                self.assertEqual(uninstall.detect_herdr_plugin_mode(), "local")
+                self.assertEqual(uninstall.detect_herdr_plugin_mode("herdr"), "local")
+
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, other_out, "")):
+                self.assertIsNone(uninstall.detect_herdr_plugin_mode("herdr"))
 
             with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, empty_out, "")):
-                self.assertIsNone(uninstall.detect_herdr_plugin_mode())
+                self.assertIsNone(uninstall.detect_herdr_plugin_mode("herdr"))
 
         with mock.patch("shutil.which", return_value=None):
-            self.assertIsNone(uninstall.detect_herdr_plugin_mode())
+            self.assertIsNone(uninstall.detect_herdr_plugin_mode("herdr"))
 
 
 class TestFindNvimReferences(unittest.TestCase):
-    def test_scans_only_relevant_config_files(self):
+    def test_scans_only_relevant_config_files_and_skips_fifos(self):
         with tempfile.TemporaryDirectory() as tmp:
             nvim_dir = Path(tmp) / "nvim"
             (nvim_dir / "lua" / "plugins").mkdir(parents=True)
@@ -61,6 +68,9 @@ class TestFindNvimReferences(unittest.TestCase):
 
             ignored = nvim_dir / "lua" / "lazy" / "ignored" / "foo.lua"
             ignored.write_text("-- herdr-nvim-session\n", encoding="utf-8")
+
+            fifo_lua = nvim_dir / "lua" / "plugins" / "fifo.lua"
+            os.mkfifo(fifo_lua)
 
             refs = uninstall.find_nvim_config_references(nvim_dir)
             self.assertEqual(refs, [plugin_spec])
@@ -89,6 +99,7 @@ class TestUninstallExecution(unittest.TestCase):
 
         return {
             "state_dir": state_dir,
+            "persistence_dir": persistence_dir,
             "persistence_session": persistence_session,
             "nvim_dir": nvim_dir,
             "spec_file": spec_file,
@@ -111,6 +122,7 @@ class TestUninstallExecution(unittest.TestCase):
             fx = self._setup_fixture(Path(tmp))
             stdout = io.StringIO()
             with (
+                mock.patch("shutil.which", return_value="/usr/bin/herdr"),
                 mock.patch.object(uninstall, "detect_herdr_plugin_mode", return_value="local"),
                 mock.patch("subprocess.run") as mock_run,
                 contextlib.redirect_stdout(stdout),
@@ -129,6 +141,7 @@ class TestUninstallExecution(unittest.TestCase):
             fx = self._setup_fixture(Path(tmp))
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
+                mock.patch("shutil.which", return_value="/usr/bin/herdr"),
                 mock.patch.object(uninstall, "detect_herdr_plugin_mode", return_value="github"),
                 mock.patch("subprocess.run") as mock_run,
                 contextlib.redirect_stdout(stdout),
@@ -148,6 +161,7 @@ class TestUninstallExecution(unittest.TestCase):
                     fx = self._setup_fixture(Path(tmp))
                     stdout = io.StringIO()
                     with (
+                        mock.patch("shutil.which", return_value="/usr/bin/herdr"),
                         mock.patch.object(uninstall, "detect_herdr_plugin_mode", return_value=mode),
                         mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as mock_run,
                         contextlib.redirect_stdout(stdout),
@@ -156,8 +170,9 @@ class TestUninstallExecution(unittest.TestCase):
 
                     self.assertEqual(rc, 0)
                     mock_run.assert_called_once_with(
-                        ["herdr", "plugin", expected_subcmd, uninstall.PLUGIN_ID],
+                        ["/usr/bin/herdr", "plugin", expected_subcmd, uninstall.PLUGIN_ID],
                         check=True,
+                        timeout=uninstall.HERDR_TIMEOUT_S,
                     )
                     self.assertTrue(fx["state_dir"].exists())
                     self.assertTrue(fx["plugin_cfg_dir"].exists())
@@ -169,6 +184,7 @@ class TestUninstallExecution(unittest.TestCase):
             fx = self._setup_fixture(Path(tmp))
             stdout = io.StringIO()
             with (
+                mock.patch("shutil.which", return_value="/usr/bin/herdr"),
                 mock.patch.object(uninstall, "detect_herdr_plugin_mode", return_value="github"),
                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as mock_run,
                 contextlib.redirect_stdout(stdout),
@@ -177,8 +193,9 @@ class TestUninstallExecution(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             mock_run.assert_called_once_with(
-                ["herdr", "plugin", "uninstall", uninstall.PLUGIN_ID],
+                ["/usr/bin/herdr", "plugin", "uninstall", uninstall.PLUGIN_ID],
                 check=True,
+                timeout=uninstall.HERDR_TIMEOUT_S,
             )
             self.assertFalse(fx["state_dir"].exists())
             self.assertFalse(fx["plugin_cfg_dir"].exists())
@@ -190,6 +207,7 @@ class TestUninstallExecution(unittest.TestCase):
             fx = self._setup_fixture(Path(tmp))
             stdout = io.StringIO()
             with (
+                mock.patch("shutil.which", return_value="/usr/bin/herdr"),
                 mock.patch.object(uninstall, "detect_herdr_plugin_mode", return_value="local"),
                 mock.patch("subprocess.run") as mock_run,
                 contextlib.redirect_stdout(stdout),
@@ -204,6 +222,69 @@ class TestUninstallExecution(unittest.TestCase):
             self.assertFalse(fx["state_dir"].exists())
             self.assertFalse(fx["plugin_cfg_dir"].exists())
             self.assertTrue(fx["persistence_session"].exists())
+
+    def test_refuses_unsafe_deletion_paths_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fx = self._setup_fixture(tmp_path)
+            outside = tmp_path / "outside_important"
+            outside.mkdir()
+            (outside / "keep.txt").write_text("safe", encoding="utf-8")
+
+            # 1. Symlinked state_dir
+            sym_state = tmp_path / "sym_state"
+            sym_state.symlink_to(outside)
+
+            # 2. Symlinked parent escaping herdr_cfg_dir
+            escaped_cfg_parent = tmp_path / "escaped_herdr_cfg"
+            escaped_cfg_parent.mkdir()
+            (escaped_cfg_parent / "plugins").mkdir()
+            (escaped_cfg_parent / "plugins" / "config").symlink_to(outside)
+
+            unsafe_targets = [
+                Path("/"),
+                Path.home(),
+                sym_state,
+                Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "nvim" / "sessions",
+            ]
+            for bad_state in unsafe_targets:
+                if not bad_state.exists() and not bad_state.is_symlink():
+                    continue
+                stderr = io.StringIO()
+                with (
+                    mock.patch("shutil.which", return_value="/usr/bin/herdr"),
+                    mock.patch.object(uninstall, "detect_herdr_plugin_mode", return_value=None),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    rc = uninstall.run_uninstall(
+                        [
+                            "--state-dir",
+                            str(bad_state),
+                            "--nvim-config-dir",
+                            str(fx["nvim_dir"]),
+                            "--herdr-config-dir",
+                            str(fx["herdr_dir"]),
+                            "--yes",
+                            "--all",
+                        ],
+                        is_tty=False,
+                    )
+                self.assertEqual(rc, 1, f"Expected refusal for {bad_state}")
+            self.assertTrue((outside / "keep.txt").exists())
+
+            # Validate symlinked parent escaping herdr_cfg_dir is rejected
+            (outside / uninstall.PLUGIN_ID).mkdir()
+            ok, reason = uninstall.validate_deletable_dir(
+                escaped_cfg_parent / "plugins" / "config" / uninstall.PLUGIN_ID,
+                expected_parent=escaped_cfg_parent,
+                expected_name=uninstall.PLUGIN_ID,
+            )
+            self.assertFalse(ok)
+            self.assertIn("outside", reason)
+
+    def test_eof_on_interactive_prompt_aborts_safely(self):
+        with mock.patch("sys.stdin", io.StringIO("")):
+            self.assertFalse(uninstall.prompt_yes_no("Delete?", default_yes=True))
 
 
 if __name__ == "__main__":

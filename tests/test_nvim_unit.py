@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone PTY unit tests for the Neovim Lua module (no Herdr server required)."""
+"""Standalone PTY unit and security regression tests for the Neovim Lua module."""
 
 import fcntl
 import hashlib
@@ -9,6 +9,7 @@ import pty
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
@@ -21,58 +22,92 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def pane_stem(pane_id: str) -> str:
+    return hashlib.sha256(pane_id.encode("utf-8")).hexdigest()
+
+
 class NvimPtySession:
-    """Runs Neovim in a real PTY with an isolated runtime & state dir."""
+    """Runs Neovim in a real PTY with fully isolated XDG/runtime/state directories."""
 
     def __init__(
         self,
         cwd: Path,
+        tmp_root: Path,
         state_dir: Path,
         args: list[str],
         env_extra: dict[str, str],
         cols: int = 120,
         rows: int = 40,
         call_setup: bool = True,
+        shada_arg: str | None = "DEFAULT_ISOLATED",
     ) -> None:
         self.cwd = cwd
         self.args = args
-        self.master, slave = pty.openpty()
-        winsize = struct.pack("HHHH", rows, cols, 0, 0)
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, winsize)
-
-        setup_line = 'require("herdr-nvim-session").setup()' if call_setup else ""
+        self.master = -1
+        self.proc: subprocess.Popen | None = None
         self.init_lua = cwd / f".init_test_{time.time_ns()}.lua"
-        self.init_lua.write_text(
-            f"""
-vim.opt.swapfile = false
-vim.opt.rtp:prepend({str(REPO_ROOT)!r})
-vim.cmd("runtime plugin/herdr-nvim-session.lua")
-{setup_line}
-""",
-            encoding="utf-8",
-        )
-
-        env = os.environ.copy()
-        env["HERDR_NVIM_STATE_DIR"] = str(state_dir)
-        env["TERM"] = "xterm-256color"
-        env.update(env_extra)
-
         self._stop_drain = threading.Event()
         self._output = bytearray()
         self._lock = threading.Lock()
-        self._drain_thread = threading.Thread(target=self._drain, daemon=True)
-        self._drain_thread.start()
+        self._drain_thread: threading.Thread | None = None
 
-        self.proc = subprocess.Popen(
-            ["nvim", "-u", str(self.init_lua), "-n", *args],
-            cwd=str(cwd),
-            env=env,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            start_new_session=True,
-        )
-        os.close(slave)
+        slave = -1
+        try:
+            self.master, slave = pty.openpty()
+            winsize = struct.pack("HHHH", rows, cols, 0, 0)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, winsize)
+
+            setup_line = 'require("herdr-nvim-session").setup()' if call_setup else ""
+            self.init_lua.write_text(
+                f"""
+vim.opt.swapfile = false
+vim.opt.rtp:prepend({json.dumps(str(REPO_ROOT))})
+vim.cmd("runtime plugin/herdr-nvim-session.lua")
+{setup_line}
+""",
+                encoding="utf-8",
+            )
+
+            xdg_root = tmp_root / "xdg"
+            for sub in ("config", "data", "state", "cache"):
+                (xdg_root / sub).mkdir(parents=True, exist_ok=True)
+
+            env = os.environ.copy()
+            env["XDG_CONFIG_HOME"] = str(xdg_root / "config")
+            env["XDG_DATA_HOME"] = str(xdg_root / "data")
+            env["XDG_STATE_HOME"] = str(xdg_root / "state")
+            env["XDG_CACHE_HOME"] = str(xdg_root / "cache")
+            env["HERDR_NVIM_STATE_DIR"] = str(state_dir)
+            env["TERM"] = "xterm-256color"
+            env.pop("NVIM", None)
+            env.update(env_extra)
+
+            self._drain_thread = threading.Thread(target=self._drain, daemon=True)
+            self._drain_thread.start()
+
+            cmd = ["nvim", "-u", str(self.init_lua), "-n"]
+            if shada_arg == "DEFAULT_ISOLATED":
+                cmd.extend(["-i", str(xdg_root / "state" / "test.shada")])
+            elif shada_arg is not None:
+                cmd.extend(["-i", shada_arg])
+            cmd.extend(args)
+
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                env=env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+            )
+        except Exception:
+            self.close_pty()
+            self.init_lua.unlink(missing_ok=True)
+            raise
+        finally:
+            if slave >= 0:
+                os.close(slave)
 
     def _drain(self) -> None:
         while not self._stop_drain.is_set():
@@ -107,18 +142,20 @@ vim.cmd("runtime plugin/herdr-nvim-session.lua")
 
     def close_pty(self) -> None:
         self._stop_drain.set()
-        self._drain_thread.join(timeout=1.0)
+        if self._drain_thread is not None:
+            self._drain_thread.join(timeout=1.0)
         if self.master >= 0:
             os.close(self.master)
             self.master = -1
 
     def wait_exit(self, timeout_s: float = 5.0) -> int:
+        assert self.proc is not None
         rc = self.proc.wait(timeout=timeout_s)
         self.close_pty()
         return rc
 
     def cleanup(self) -> None:
-        if self.proc.poll() is None:
+        if self.proc is not None and self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(timeout=3)
         self.close_pty()
@@ -129,19 +166,24 @@ vim.cmd("runtime plugin/herdr-nvim-session.lua")
 class TestNvimModuleUnit(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="herdr-nvim-unit-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.proj = self.tmp / "proj"
         self.proj.mkdir()
         self.state_dir = self.tmp / "state"
+
+        # Bind a real user-owned Unix domain socket so herdr_context() validates it strictly
         self.sock_path = str(self.tmp / "herdr.sock")
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(self.sock_path)
+        self._sock.listen(1)
+        self.addCleanup(self._sock.close)
+
         self.sock_hash = hashlib.sha256(self.sock_path.encode()).hexdigest()
         self.pane_dir = self.state_dir / self.sock_hash
 
         for name, marker in [("alpha.lua", "ALPH"), ("beta.lua", "BETA"), ("gamma.lua", "GAMM")]:
             lines = [f"-- {marker} {i:02d}" for i in range(1, 61)]
             (self.proj / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def herdr_env(self, pane_id: str, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = {
@@ -154,52 +196,57 @@ class TestNvimModuleUnit(unittest.TestCase):
         return env
 
     def test_sighup_sigterm_sigkill_and_restore(self):
-        # 1. Pane 1 saves alpha.lua (line 25) + vsplit beta.lua (line 40) and exits via SIGHUP (PTY close)
-        s1 = NvimPtySession(self.proj, self.state_dir, ["alpha.lua"], self.herdr_env("w1:p1"))
+        p1_stem = pane_stem("w1:p1")
+        p2_stem = pane_stem("w1:p2")
+        p3_stem = pane_stem("w1:p3")
+
+        s1 = NvimPtySession(self.proj, self.tmp, self.state_dir, ["alpha.lua"], self.herdr_env("w1:p1"))
         try:
-            meta1 = self.pane_dir / "w1_p1.json"
+            meta1 = self.pane_dir / f"{p1_stem}.json"
             s1.wait_for_file(meta1)
             s1.send_ex("25")
             s1.send_ex("vsplit beta.lua")
             s1.send_ex("40")
-            time.sleep(0.8)  # debounce save
+            time.sleep(0.8)
             s1.close_pty()  # SIGHUP
             s1.wait_exit()
             self.assertTrue(meta1.exists())
-            self.assertTrue((self.pane_dir / "w1_p1.vim").exists())
+            self.assertTrue((self.pane_dir / f"{p1_stem}.vim").exists())
+            self.assertEqual(self.pane_dir.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(meta1.stat().st_mode & 0o777, 0o600)
         finally:
             s1.cleanup()
 
-        # 2. Pane 2 in SAME cwd saves gamma.lua (line 33) and exits via SIGTERM
-        s2 = NvimPtySession(self.proj, self.state_dir, ["gamma.lua"], self.herdr_env("w1:p2"))
+        s2 = NvimPtySession(self.proj, self.tmp, self.state_dir, ["gamma.lua"], self.herdr_env("w1:p2"))
         try:
-            meta2 = self.pane_dir / "w1_p2.json"
+            meta2 = self.pane_dir / f"{p2_stem}.json"
             s2.wait_for_file(meta2)
             s2.send_ex("33")
             time.sleep(0.2)
+            assert s2.proc is not None
             os.killpg(s2.proc.pid, signal.SIGTERM)
             s2.wait_exit()
             self.assertTrue(meta2.exists())
-            self.assertTrue((self.pane_dir / "w1_p2.vim").exists())
+            self.assertTrue((self.pane_dir / f"{p2_stem}.vim").exists())
         finally:
             s2.cleanup()
 
-        # 3. Pane 3 in SAME cwd runs SIGKILL after debounced save
-        s3 = NvimPtySession(self.proj, self.state_dir, ["alpha.lua"], self.herdr_env("w1:p3"))
+        s3 = NvimPtySession(self.proj, self.tmp, self.state_dir, ["alpha.lua"], self.herdr_env("w1:p3"))
         try:
-            meta3 = self.pane_dir / "w1_p3.json"
+            meta3 = self.pane_dir / f"{p3_stem}.json"
             s3.wait_for_file(meta3)
             time.sleep(0.8)
+            assert s3.proc is not None
             os.kill(s3.proc.pid, signal.SIGKILL)
             s3.wait_exit()
             self.assertTrue(meta3.exists())
-            self.assertTrue((self.pane_dir / "w1_p3.vim").exists())
+            self.assertTrue((self.pane_dir / f"{p3_stem}.vim").exists())
         finally:
             s3.cleanup()
 
-        # 4. Restore Pane 1 with HERDR_NVIM_RESTORE=1 and verify exact buffers & cursor lines
         r1 = NvimPtySession(
             self.proj,
+            self.tmp,
             self.state_dir,
             [],
             self.herdr_env("w1:p1", {"HERDR_NVIM_RESTORE": "1"}),
@@ -208,21 +255,20 @@ class TestNvimModuleUnit(unittest.TestCase):
             probe1 = self.tmp / "probe1.txt"
             time.sleep(0.6)
             r1.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {str(probe1)!r})"
+                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe1))})"
             )
             r1.wait_for_file(probe1)
             self.assertEqual(probe1.read_text(encoding="utf-8").strip(), "beta.lua:40")
-            # Clean quit deletes pane 1 state
             r1.send_ex("qa!")
             r1.wait_exit()
-            self.assertFalse((self.pane_dir / "w1_p1.json").exists())
-            self.assertFalse((self.pane_dir / "w1_p1.vim").exists())
+            self.assertFalse((self.pane_dir / f"{p1_stem}.json").exists())
+            self.assertFalse((self.pane_dir / f"{p1_stem}.vim").exists())
         finally:
             r1.cleanup()
 
-        # 5. Restore Pane 2 independently (not clobbered by Pane 1!)
         r2 = NvimPtySession(
             self.proj,
+            self.tmp,
             self.state_dir,
             [],
             self.herdr_env("w1:p2", {"HERDR_NVIM_RESTORE": "1"}),
@@ -231,7 +277,7 @@ class TestNvimModuleUnit(unittest.TestCase):
             probe2 = self.tmp / "probe2.txt"
             time.sleep(0.6)
             r2.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {str(probe2)!r})"
+                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe2))})"
             )
             r2.wait_for_file(probe2)
             self.assertEqual(probe2.read_text(encoding="utf-8").strip(), "gamma.lua:33")
@@ -241,25 +287,24 @@ class TestNvimModuleUnit(unittest.TestCase):
             r2.cleanup()
 
     def test_manual_auto_restore_dir_and_plain(self):
-        # Save a session first in proj
-        s = NvimPtySession(self.proj, self.state_dir, ["beta.lua"], self.herdr_env("w1:p1"))
+        p1_stem = pane_stem("w1:p1")
+        s = NvimPtySession(self.proj, self.tmp, self.state_dir, ["beta.lua"], self.herdr_env("w1:p1"))
         try:
-            s.wait_for_file(self.pane_dir / "w1_p1.json")
+            s.wait_for_file(self.pane_dir / f"{p1_stem}.json")
             s.send_ex("22")
             time.sleep(0.8)
             s.send_ex("qa!")
             s.wait_exit()
-            self.assertFalse((self.pane_dir / "w1_p1.json").exists())
+            self.assertFalse((self.pane_dir / f"{p1_stem}.json").exists())
         finally:
             s.cleanup()
 
-        # Manual `nvim .` restores standalone cwd session
-        r_dir = NvimPtySession(self.proj, self.state_dir, ["."], self.herdr_env("w1:p4"))
+        r_dir = NvimPtySession(self.proj, self.tmp, self.state_dir, ["."], self.herdr_env("w1:p4"))
         try:
             probe = self.tmp / "probe_dir.txt"
             time.sleep(0.6)
             r_dir.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {str(probe)!r})"
+                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe))})"
             )
             r_dir.wait_for_file(probe)
             self.assertEqual(probe.read_text(encoding="utf-8").strip(), "beta.lua:22")
@@ -268,13 +313,12 @@ class TestNvimModuleUnit(unittest.TestCase):
         finally:
             r_dir.cleanup()
 
-        # Manual plain `nvim` restores standalone cwd session
-        r_plain = NvimPtySession(self.proj, self.state_dir, [], self.herdr_env("w1:p4"))
+        r_plain = NvimPtySession(self.proj, self.tmp, self.state_dir, [], self.herdr_env("w1:p4"))
         try:
             probe = self.tmp / "probe_plain.txt"
             time.sleep(0.6)
             r_plain.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {str(probe)!r})"
+                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe))})"
             )
             r_plain.wait_for_file(probe)
             self.assertEqual(probe.read_text(encoding="utf-8").strip(), "beta.lua:22")
@@ -284,21 +328,23 @@ class TestNvimModuleUnit(unittest.TestCase):
             r_plain.cleanup()
 
     def test_transient_commit_and_user_commands(self):
+        p5_stem = pane_stem("w1:p5")
+        p6_stem = pane_stem("w1:p6")
+
         commit = self.proj / "COMMIT_EDITMSG"
         commit.write_text("# commit\n", encoding="utf-8")
-        sc = NvimPtySession(self.proj, self.state_dir, ["COMMIT_EDITMSG"], self.herdr_env("w1:p5"))
+        sc = NvimPtySession(self.proj, self.tmp, self.state_dir, ["COMMIT_EDITMSG"], self.herdr_env("w1:p5"))
         try:
             time.sleep(0.8)
-            self.assertFalse((self.pane_dir / "w1_p5.json").exists())
+            self.assertFalse((self.pane_dir / f"{p5_stem}.json").exists())
             sc.send_ex("qa!")
             sc.wait_exit()
         finally:
             sc.cleanup()
 
-        # :HerdrSessionStatus and :HerdrSessionStop work cleanly
-        su = NvimPtySession(self.proj, self.state_dir, ["alpha.lua"], self.herdr_env("w1:p6"))
+        su = NvimPtySession(self.proj, self.tmp, self.state_dir, ["alpha.lua"], self.herdr_env("w1:p6"))
         try:
-            meta6 = self.pane_dir / "w1_p6.json"
+            meta6 = self.pane_dir / f"{p6_stem}.json"
             su.wait_for_file(meta6)
             su.send_ex("HerdrSessionStatus")
             su.send_ex("HerdrSessionStop")
@@ -310,23 +356,31 @@ class TestNvimModuleUnit(unittest.TestCase):
             su.cleanup()
 
     def test_zero_config_auto_setup(self):
-        # Save without calling require("herdr-nvim-session").setup()
-        s = NvimPtySession(self.proj, self.state_dir, ["gamma.lua"], self.herdr_env("w1:p7"), call_setup=False)
+        p7_stem = pane_stem("w1:p7")
+        s = NvimPtySession(
+            self.proj,
+            self.tmp,
+            self.state_dir,
+            ["gamma.lua"],
+            self.herdr_env("w1:p7"),
+            call_setup=False,
+        )
         try:
-            meta7 = self.pane_dir / "w1_p7.json"
+            meta7 = self.pane_dir / f"{p7_stem}.json"
             s.wait_for_file(meta7)
             s.send_ex("42")
             time.sleep(0.2)
+            assert s.proc is not None
             os.killpg(s.proc.pid, signal.SIGTERM)
             s.wait_exit()
             self.assertTrue(meta7.exists())
-            self.assertTrue((self.pane_dir / "w1_p7.vim").exists())
+            self.assertTrue((self.pane_dir / f"{p7_stem}.vim").exists())
         finally:
             s.cleanup()
 
-        # Restore without calling require("herdr-nvim-session").setup()
         r = NvimPtySession(
             self.proj,
+            self.tmp,
             self.state_dir,
             [],
             self.herdr_env("w1:p7", {"HERDR_NVIM_RESTORE": "1"}),
@@ -336,16 +390,140 @@ class TestNvimModuleUnit(unittest.TestCase):
             probe = self.tmp / "probe_zero_cfg.txt"
             time.sleep(0.6)
             r.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {str(probe)!r})"
+                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe))})"
             )
             r.wait_for_file(probe)
             self.assertEqual(probe.read_text(encoding="utf-8").strip(), "gamma.lua:42")
             r.send_ex("qa!")
             r.wait_exit()
-            self.assertFalse((self.pane_dir / "w1_p7.json").exists())
-            self.assertFalse((self.pane_dir / "w1_p7.vim").exists())
+            self.assertFalse((self.pane_dir / f"{p7_stem}.json").exists())
+            self.assertFalse((self.pane_dir / f"{p7_stem}.vim").exists())
         finally:
             r.cleanup()
+
+    def test_security_symlink_and_world_writable_refused(self):
+        p8_stem = pane_stem("w1:p8")
+        self.pane_dir.mkdir(parents=True, mode=0o700)
+        marker = self.tmp / "pwned_symlink.txt"
+        evil = self.tmp / "evil.vim"
+        evil.write_text(
+            f'lua vim.fn.writefile({{"pwned"}}, {json.dumps(str(marker))})\n',
+            encoding="utf-8",
+        )
+        sess_link = self.pane_dir / f"{p8_stem}.vim"
+        sess_link.symlink_to(evil)
+
+        r1 = NvimPtySession(
+            self.proj,
+            self.tmp,
+            self.state_dir,
+            [],
+            self.herdr_env("w1:p8", {"HERDR_NVIM_RESTORE": "1"}),
+        )
+        try:
+            time.sleep(0.7)
+            self.assertFalse(marker.exists(), "Symlinked session file must NEVER be sourced!")
+            r1.send_ex("qa!")
+            r1.wait_exit()
+        finally:
+            r1.cleanup()
+
+        # Now replace symlink with a real file, but make pane_dir world-writable (0777)
+        sess_link.unlink(missing_ok=True)
+        sess_link.write_text(
+            f'lua vim.fn.writefile({{"pwned"}}, {json.dumps(str(marker))})\n',
+            encoding="utf-8",
+        )
+        os.chmod(self.pane_dir, 0o777)
+        r2 = NvimPtySession(
+            self.proj,
+            self.tmp,
+            self.state_dir,
+            [],
+            self.herdr_env("w1:p8", {"HERDR_NVIM_RESTORE": "1"}),
+        )
+        try:
+            time.sleep(0.7)
+            self.assertFalse(marker.exists(), "Session inside 0777 dir must NEVER be sourced!")
+            r2.send_ex("qa!")
+            r2.wait_exit()
+        finally:
+            r2.cleanup()
+
+    def test_security_nested_nvim_privacy_flags_sessionoptions_and_newline_env(self):
+        p9_stem = pane_stem("w1:p9")
+        outer = NvimPtySession(self.proj, self.tmp, self.state_dir, ["alpha.lua"], self.herdr_env("w1:p9"))
+        try:
+            meta9 = self.pane_dir / f"{p9_stem}.json"
+            vim9 = self.pane_dir / f"{p9_stem}.vim"
+            outer.wait_for_file(meta9)
+
+            # Set a global secret and verify strip_sensitive_sessionoptions excludes globals
+            outer.send_ex("let g:SECRET_TOKEN = 'super_secret_123'")
+            outer.send_ex("HerdrSessionSave")
+            time.sleep(0.3)
+            self.assertNotIn("SECRET_TOKEN", vim9.read_text(encoding="utf-8"))
+
+            # Nested Neovim (NVIM env set) in same pane must NOT overwrite or delete outer state on clean quit
+            nested = NvimPtySession(
+                self.proj,
+                self.tmp,
+                self.state_dir,
+                ["gamma.lua"],
+                self.herdr_env("w1:p9", {"NVIM": "/tmp/fake-outer.sock"}),
+            )
+            try:
+                time.sleep(0.7)
+                nested.send_ex("qa!")
+                nested.wait_exit()
+            finally:
+                nested.cleanup()
+
+            self.assertTrue(meta9.exists(), "Nested nvim clean quit deleted outer pane state!")
+            self.assertTrue(vim9.exists(), "Nested nvim clean quit deleted outer pane session!")
+            self.assertIn("alpha.lua", vim9.read_text(encoding="utf-8"))
+            self.assertNotIn("gamma.lua", vim9.read_text(encoding="utf-8"))
+
+            outer.send_ex("qa!")
+            outer.wait_exit()
+        finally:
+            outer.cleanup()
+
+        # Privacy flags (-n + -i NONE => swapfile=false and shada="") must skip saving
+        p10_stem = pane_stem("w1:p10")
+        priv = NvimPtySession(
+            self.proj,
+            self.tmp,
+            self.state_dir,
+            ["alpha.lua"],
+            self.herdr_env("w1:p10"),
+            shada_arg="NONE",
+        )
+        try:
+            time.sleep(0.8)
+            self.assertFalse((self.pane_dir / f"{p10_stem}.json").exists())
+            priv.send_ex("qa!")
+            priv.wait_exit()
+        finally:
+            priv.cleanup()
+
+        # Newline in HERDR_NVIM_STATE_DIR must be rejected (no Vimscript command injection)
+        pwn_marker = self.tmp / "newline_pwned.txt"
+        evil_state_dir = f"/tmp/evil\nlua vim.fn.writefile({{'pwned'}}, {json.dumps(str(pwn_marker))})"
+        bad_env = NvimPtySession(
+            self.proj,
+            self.tmp,
+            Path(evil_state_dir),
+            ["alpha.lua"],
+            self.herdr_env("w1:p11"),
+        )
+        try:
+            time.sleep(0.7)
+            self.assertFalse(pwn_marker.exists(), "Newline in HERDR_NVIM_STATE_DIR executed Vimscript!")
+            bad_env.send_ex("qa!")
+            bad_env.wait_exit()
+        finally:
+            bad_env.cleanup()
 
 
 if __name__ == "__main__":

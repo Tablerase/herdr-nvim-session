@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -13,7 +14,11 @@ import tempfile
 import time
 from pathlib import Path
 
-SESSION_NAME = "herdr-nvim-session-e2e"
+SESSION_NAME = f"herdr-nvim-session-e2e-{os.getpid()}-{int(time.time())}"
+
+
+def pane_stem(pane_id: str) -> str:
+    return hashlib.sha256(pane_id.encode("utf-8")).hexdigest()
 
 
 def socket_path_for_session() -> Path:
@@ -106,7 +111,11 @@ def wait_nvim_running(sock: Path, pane_id: str, timeout: float = 12.0) -> int:
             info = rpc(sock, "pane.process_info", {"pane_id": pane_id})["process_info"]
             for p in info.get("foreground_processes") or []:
                 pid = p.get("pid")
-                if pid and Path(f"/proc/{pid}/comm").read_text().strip() == "nvim":
+                name = os.path.basename(str(p.get("name") or ""))
+                argv0 = ""
+                if isinstance(p.get("argv"), list) and p["argv"]:
+                    argv0 = os.path.basename(str(p["argv"][0]))
+                if pid and (name == "nvim" or argv0 == "nvim"):
                     return pid
         except Exception:
             pass
@@ -139,13 +148,12 @@ def cleanup(sock_path: Path | None, proj_dir: Path) -> None:
     subprocess.run(["herdr", "session", "stop", SESSION_NAME], capture_output=True)
     time.sleep(0.3)
     subprocess.run(["herdr", "session", "delete", SESSION_NAME], capture_output=True)
-    if proj_dir.exists():
-        shutil.rmtree(proj_dir, ignore_errors=True)
+    xdg_state = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+    base_state = Path(os.environ.get("HERDR_NVIM_STATE_DIR") or (xdg_state / "nvim" / "herdr-nvim"))
     if sock_path is not None:
         h = hashlib.sha256(str(sock_path).encode()).hexdigest()
-        state_dir = Path.home() / ".local" / "state" / "nvim" / "herdr-nvim" / h
-        shutil.rmtree(state_dir, ignore_errors=True)
-    sess_dir = Path.home() / ".local" / "state" / "nvim" / "sessions"
+        shutil.rmtree(base_state / h, ignore_errors=True)
+    sess_dir = xdg_state / "nvim" / "sessions"
     if sess_dir.is_dir():
         for p in sess_dir.glob(f"*{proj_dir.name}*.vim"):
             p.unlink(missing_ok=True)
@@ -159,147 +167,145 @@ def main() -> int:
         print("SKIP: `nvim` binary not found on PATH; skipping live Herdr E2E test.")
         return 0
 
-    proj_dir = Path(tempfile.mkdtemp(prefix="herdr-nvim-e2e-"))
-    sock_path: Path | None = None
-    proc: subprocess.Popen | None = None
-    try:
-        cleanup(None, proj_dir)
-        proj_dir.mkdir(parents=True, exist_ok=True)
-        for name, marker in [("alpha.lua", "ALPH"), ("beta.lua", "BETA"), ("gamma.lua", "GAMM")]:
-            lines = [f"-- {marker} {i:02d}" for i in range(1, 61)]
-            (proj_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="herdr-nvim-e2e-") as tmp:
+        proj_dir = Path(tmp)
+        sock_path: Path | None = None
+        proc: subprocess.Popen | None = None
+        try:
+            for name, marker in [("alpha.lua", "ALPH"), ("beta.lua", "BETA"), ("gamma.lua", "GAMM")]:
+                lines = [f"-- {marker} {i:02d}" for i in range(1, 61)]
+                (proj_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        print("[1] Starting isolated Herdr test server...")
-        proc = start_server()
-        sock_path = socket_path_for_session()
+            print("[1] Starting isolated Herdr test server...")
+            proc = start_server()
+            sock_path = socket_path_for_session()
 
-        rpc(sock_path, "workspace.create", {"cwd": str(proj_dir)})
-        snap = rpc(sock_path, "session.snapshot", {})["snapshot"]
-        panes = [p for p in snap["panes"] if p.get("cwd") == str(proj_dir)] or snap["panes"]
-        pane1 = panes[-1]["pane_id"]
-        pane2 = rpc(sock_path, "pane.split", {"pane_id": pane1, "direction": "right", "cwd": str(proj_dir)})["pane"]["pane_id"]
-        pane3 = rpc(sock_path, "pane.split", {"pane_id": pane2, "direction": "down", "cwd": str(proj_dir)})["pane"]["pane_id"]
-        pane4 = rpc(sock_path, "pane.split", {"pane_id": pane1, "direction": "down", "cwd": str(proj_dir)})["pane"]["pane_id"]
-        pane5 = rpc(sock_path, "pane.split", {"pane_id": pane4, "direction": "right", "cwd": str(proj_dir)})["pane"]["pane_id"]
+            rpc(sock_path, "workspace.create", {"cwd": str(proj_dir)})
+            snap = rpc(sock_path, "session.snapshot", {})["snapshot"]
+            panes = [p for p in snap["panes"] if p.get("cwd") == str(proj_dir)] or snap["panes"]
+            pane1 = panes[-1]["pane_id"]
+            pane2 = rpc(sock_path, "pane.split", {"pane_id": pane1, "direction": "right", "cwd": str(proj_dir)})["pane"]["pane_id"]
+            pane3 = rpc(sock_path, "pane.split", {"pane_id": pane2, "direction": "down", "cwd": str(proj_dir)})["pane"]["pane_id"]
+            pane4 = rpc(sock_path, "pane.split", {"pane_id": pane1, "direction": "down", "cwd": str(proj_dir)})["pane"]["pane_id"]
+            pane5 = rpc(sock_path, "pane.split", {"pane_id": pane4, "direction": "right", "cwd": str(proj_dir)})["pane"]["pane_id"]
 
-        for p in (pane1, pane2, pane3, pane4, pane5):
-            wait_shell_idle(sock_path, p)
+            for p in (pane1, pane2, pane3, pane4, pane5):
+                wait_shell_idle(sock_path, p)
 
-        print("[2] Launching test editors and background panes...")
-        rpc(sock_path, "pane.send_input", {"pane_id": pane1, "text": "nvim .", "keys": ["Enter"]})
-        wait_nvim_running(sock_path, pane1)
-        wait_pane_text(sock_path, pane1, "alpha.lua")
-        nvim_ex(sock_path, pane1, "Neotree close", "edit alpha.lua", "25", "vsplit beta.lua", "40", "Neotree show")
-        wait_pane_text(sock_path, pane1, "BETA 40")
+            print("[2] Launching test editors and background panes...")
+            rpc(sock_path, "pane.send_input", {"pane_id": pane1, "text": "nvim .", "keys": ["Enter"]})
+            wait_nvim_running(sock_path, pane1)
+            wait_pane_text(sock_path, pane1, "alpha.lua")
+            nvim_ex(sock_path, pane1, "Neotree close", "edit alpha.lua", "25", "vsplit beta.lua", "40", "Neotree show")
+            wait_pane_text(sock_path, pane1, "BETA 40")
 
-        rpc(sock_path, "pane.send_input", {"pane_id": pane2, "text": "nvim gamma.lua", "keys": ["Enter"]})
-        wait_nvim_running(sock_path, pane2)
-        wait_pane_text(sock_path, pane2, "GAMM 01")
-        nvim_ex(sock_path, pane2, "33")
-        wait_pane_text(sock_path, pane2, "GAMM 33")
+            rpc(sock_path, "pane.send_input", {"pane_id": pane2, "text": "nvim gamma.lua", "keys": ["Enter"]})
+            wait_nvim_running(sock_path, pane2)
+            wait_pane_text(sock_path, pane2, "GAMM 01")
+            nvim_ex(sock_path, pane2, "33")
+            wait_pane_text(sock_path, pane2, "GAMM 33")
 
-        rpc(sock_path, "pane.send_input", {"pane_id": pane3, "text": f"sleep 600 >{proj_dir}/dummy.log 2>&1", "keys": ["Enter"]})
-        time.sleep(0.4)
+            dummy_log = shlex.quote(str(proj_dir / "dummy.log"))
+            rpc(sock_path, "pane.send_input", {"pane_id": pane3, "text": f"sleep 600 >{dummy_log} 2>&1", "keys": ["Enter"]})
+            time.sleep(0.4)
 
-        rpc(sock_path, "pane.send_input", {"pane_id": pane4, "text": "nvim alpha.lua", "keys": ["Enter"]})
-        wait_nvim_running(sock_path, pane4)
-        wait_pane_text(sock_path, pane4, "ALPH 01")
-        time.sleep(0.8)
-        nvim_ex(sock_path, pane4, "qa")
-        wait_shell_idle(sock_path, pane4)
-
-        # Pane 5: save nvim session, then close the pane entirely so stale record must be pruned on next startup
-        rpc(sock_path, "pane.send_input", {"pane_id": pane5, "text": "nvim beta.lua", "keys": ["Enter"]})
-        wait_nvim_running(sock_path, pane5)
-        wait_pane_text(sock_path, pane5, "BETA 01")
-        time.sleep(0.8)
-        rpc(sock_path, "pane.close", {"pane_id": pane5})
-        time.sleep(0.5)
-
-        state_hash = hashlib.sha256(str(sock_path).encode()).hexdigest()
-        state_dir = Path.home() / ".local" / "state" / "nvim" / "herdr-nvim" / state_hash
-        saved_jsons = sorted(p.name for p in state_dir.glob("*.json")) if state_dir.exists() else []
-        assert len(saved_jsons) == 3, f"Expected pane1, pane2, and closed pane5 state JSONs, got {saved_jsons}"
-
-        pane2_pid = wait_nvim_running(sock_path, pane2)
-        print(f"[3] Testing SIGKILL resilience on pane2 (pid={pane2_pid})...")
-        os.kill(pane2_pid, signal.SIGKILL)
-        time.sleep(0.5)
-
-        print("[4] Stopping and restarting Herdr server...")
-        stop_server(proc)
-        proc = start_server()
-
-        wait_nvim_running(sock_path, pane1, timeout=15.0)
-        wait_nvim_running(sock_path, pane2, timeout=15.0)
-
-        p1_text = wait_pane_text(sock_path, pane1, "BETA 40", timeout=10.0)
-        assert "ALPH 25" in p1_text or "alpha.lua" in p1_text, f"pane1 missing alpha.lua:\n{p1_text}"
-        assert "neo-tree filesystem" not in p1_text, f"pane1 has ghost neo-tree buffer:\n{p1_text}"
-        print("    PASS: pane1 restored both alpha.lua and beta.lua (line 40) with no ghost neo-tree buffer!")
-
-        p2_text = wait_pane_text(sock_path, pane2, "GAMM 33", timeout=10.0)
-        assert "ALPH " not in p2_text, f"pane2 was clobbered by pane1:\n{p2_text}"
-        print("    PASS: pane2 restored gamma.lua (line 33) independently!")
-
-        # Closed pane5 should have been pruned automatically on startup
-        pane5_key = pane5.replace(":", "_")
-        assert not (state_dir / f"{pane5_key}.json").exists(), "Stale closed pane5 state was not pruned!"
-        print("    PASS: Stale closed pane5 record was pruned!")
-
-        for label, pid_name in [("pane3 (redirected-fd)", pane3), ("pane4 (cleanly quit)", pane4)]:
-            info = rpc(sock_path, "pane.process_info", {"pane_id": pid_name})["process_info"]
-            shell_pid = info["shell_pid"]
-            fg = info["foreground_processes"]
-            assert len(fg) == 1 and fg[0]["pid"] == shell_pid, f"{label} should be idle shell, got {fg}"
-            print(f"    PASS: {label} stayed an idle shell!")
-
-        print("[5] Testing second consecutive server restart...")
-        stop_server(proc)
-        proc = start_server()
-        wait_nvim_running(sock_path, pane1, timeout=15.0)
-        wait_nvim_running(sock_path, pane2, timeout=15.0)
-        wait_pane_text(sock_path, pane1, "BETA 40", timeout=10.0)
-        wait_pane_text(sock_path, pane2, "GAMM 33", timeout=10.0)
-        print("    PASS: Both pane1 and pane2 survived a second consecutive restart!")
-
-        nvim_ex(sock_path, pane1, "qa")
-        nvim_ex(sock_path, pane2, "qa")
-        wait_shell_idle(sock_path, pane1)
-        wait_shell_idle(sock_path, pane2)
-        assert sorted(p.name for p in state_dir.glob("*.json")) == [], "Cleanly quitting pane1 & pane2 should remove state files!"
-        print("    PASS: Cleanly quitting restored panes removed their state files!")
-
-        print("[6] Testing manual `nvim .` and plain `nvim` auto-restore in pane4...")
-        wait_shell_idle(sock_path, pane4)
-        for cmd_label, launch_cmd in [("nvim .", "nvim ."), ("nvim", "nvim")]:
-            rpc(sock_path, "pane.send_input", {"pane_id": pane4, "text": launch_cmd, "keys": ["Enter"]})
-            wait_nvim_running(sock_path, pane4, timeout=10.0)
-            time.sleep(2.5)
-            p4_text = pane_visible(sock_path, pane4)
-            assert any(tok in p4_text for tok in ("BETA ", "GAMM ", "ALPH ", "beta.lua")), (
-                f"Manual `{cmd_label}` did not auto-restore:\n{p4_text}"
-            )
-            print(f"    PASS: Manual `{cmd_label}` auto-restored saved session!")
+            rpc(sock_path, "pane.send_input", {"pane_id": pane4, "text": "nvim alpha.lua", "keys": ["Enter"]})
+            wait_nvim_running(sock_path, pane4)
+            wait_pane_text(sock_path, pane4, "ALPH 01")
+            time.sleep(0.8)
             nvim_ex(sock_path, pane4, "qa")
             wait_shell_idle(sock_path, pane4)
 
-        print("[7] Testing transient COMMIT_EDITMSG is ignored...")
-        (proj_dir / "COMMIT_EDITMSG").write_text("# test commit\n", encoding="utf-8")
-        rpc(sock_path, "pane.send_input", {"pane_id": pane4, "text": "nvim COMMIT_EDITMSG", "keys": ["Enter"]})
-        wait_nvim_running(sock_path, pane4, timeout=10.0)
-        time.sleep(1.5)
-        pane4_key = pane4.replace(":", "_")
-        assert not (state_dir / f"{pane4_key}.json").exists(), "COMMIT_EDITMSG should NOT create a state file!"
-        print("    PASS: Transient COMMIT_EDITMSG was ignored!")
+            # Pane 5: save nvim session, then close the pane entirely so stale record must be pruned on next startup
+            rpc(sock_path, "pane.send_input", {"pane_id": pane5, "text": "nvim beta.lua", "keys": ["Enter"]})
+            wait_nvim_running(sock_path, pane5)
+            wait_pane_text(sock_path, pane5, "BETA 01")
+            time.sleep(0.8)
+            rpc(sock_path, "pane.close", {"pane_id": pane5})
+            time.sleep(0.5)
 
-        print("\nALL E2E TESTS PASSED!")
-        return 0
-    finally:
-        print("[cleanup] Stopping and deleting isolated test session...")
-        if proc is not None:
+            xdg_state = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+            base_state = Path(os.environ.get("HERDR_NVIM_STATE_DIR") or (xdg_state / "nvim" / "herdr-nvim"))
+            state_dir = base_state / hashlib.sha256(str(sock_path).encode()).hexdigest()
+            saved_jsons = sorted(p.name for p in state_dir.glob("*.json")) if state_dir.exists() else []
+            assert len(saved_jsons) == 3, f"Expected pane1, pane2, and closed pane5 state JSONs, got {saved_jsons}"
+
+            pane2_pid = wait_nvim_running(sock_path, pane2)
+            print(f"[3] Testing SIGKILL resilience on pane2 (pid={pane2_pid})...")
+            os.kill(pane2_pid, signal.SIGKILL)
+            time.sleep(0.5)
+
+            print("[4] Stopping and restarting Herdr server...")
             stop_server(proc)
-        cleanup(sock_path, proj_dir)
+            proc = start_server()
+
+            wait_nvim_running(sock_path, pane1, timeout=15.0)
+            wait_nvim_running(sock_path, pane2, timeout=15.0)
+
+            p1_text = wait_pane_text(sock_path, pane1, "BETA 40", timeout=10.0)
+            assert "ALPH 25" in p1_text or "alpha.lua" in p1_text, f"pane1 missing alpha.lua:\n{p1_text}"
+            assert "neo-tree filesystem" not in p1_text, f"pane1 has ghost neo-tree buffer:\n{p1_text}"
+            print("    PASS: pane1 restored both alpha.lua and beta.lua (line 40) with no ghost neo-tree buffer!")
+
+            p2_text = wait_pane_text(sock_path, pane2, "GAMM 33", timeout=10.0)
+            assert "ALPH " not in p2_text, f"pane2 was clobbered by pane1:\n{p2_text}"
+            print("    PASS: pane2 restored gamma.lua (line 33) independently!")
+
+            assert not (state_dir / f"{pane_stem(pane5)}.json").exists(), "Stale closed pane5 state was not pruned!"
+            print("    PASS: Stale closed pane5 record was pruned!")
+
+            for label, pid_name in [("pane3 (redirected-fd)", pane3), ("pane4 (cleanly quit)", pane4)]:
+                info = rpc(sock_path, "pane.process_info", {"pane_id": pid_name})["process_info"]
+                shell_pid = info["shell_pid"]
+                fg = info["foreground_processes"]
+                assert len(fg) == 1 and fg[0]["pid"] == shell_pid, f"{label} should be idle shell, got {fg}"
+                print(f"    PASS: {label} stayed an idle shell!")
+
+            print("[5] Testing second consecutive server restart...")
+            stop_server(proc)
+            proc = start_server()
+            wait_nvim_running(sock_path, pane1, timeout=15.0)
+            wait_nvim_running(sock_path, pane2, timeout=15.0)
+            wait_pane_text(sock_path, pane1, "BETA 40", timeout=10.0)
+            wait_pane_text(sock_path, pane2, "GAMM 33", timeout=10.0)
+            print("    PASS: Both pane1 and pane2 survived a second consecutive restart!")
+
+            nvim_ex(sock_path, pane1, "qa")
+            nvim_ex(sock_path, pane2, "qa")
+            wait_shell_idle(sock_path, pane1)
+            wait_shell_idle(sock_path, pane2)
+            assert sorted(p.name for p in state_dir.glob("*.json")) == [], "Cleanly quitting pane1 & pane2 should remove state files!"
+            print("    PASS: Cleanly quitting restored panes removed their state files!")
+
+            print("[6] Testing manual `nvim .` and plain `nvim` auto-restore in pane4...")
+            wait_shell_idle(sock_path, pane4)
+            for cmd_label, launch_cmd in [("nvim .", "nvim ."), ("nvim", "nvim")]:
+                rpc(sock_path, "pane.send_input", {"pane_id": pane4, "text": launch_cmd, "keys": ["Enter"]})
+                wait_nvim_running(sock_path, pane4, timeout=10.0)
+                time.sleep(2.5)
+                p4_text = pane_visible(sock_path, pane4)
+                assert any(tok in p4_text for tok in ("BETA ", "GAMM ", "ALPH ", "beta.lua")), (
+                    f"Manual `{cmd_label}` did not auto-restore:\n{p4_text}"
+                )
+                print(f"    PASS: Manual `{cmd_label}` auto-restored saved session!")
+                nvim_ex(sock_path, pane4, "qa")
+                wait_shell_idle(sock_path, pane4)
+
+            print("[7] Testing transient COMMIT_EDITMSG is ignored...")
+            (proj_dir / "COMMIT_EDITMSG").write_text("# test commit\n", encoding="utf-8")
+            rpc(sock_path, "pane.send_input", {"pane_id": pane4, "text": "nvim COMMIT_EDITMSG", "keys": ["Enter"]})
+            wait_nvim_running(sock_path, pane4, timeout=10.0)
+            time.sleep(1.5)
+            assert not (state_dir / f"{pane_stem(pane4)}.json").exists(), "COMMIT_EDITMSG should NOT create a state file!"
+            print("    PASS: Transient COMMIT_EDITMSG was ignored!")
+
+            print("\nALL E2E TESTS PASSED!")
+            return 0
+        finally:
+            print("[cleanup] Stopping and deleting isolated test session...")
+            if proc is not None:
+                stop_server(proc)
+            cleanup(sock_path, proj_dir)
 
 
 if __name__ == "__main__":

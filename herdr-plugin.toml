@@ -6,4 +6,4 @@ description = "Persist and automatically restore Neovim sessions per Herdr pane 
 platforms = ["linux", "macos"]
 
 [[startup]]
-command = ["python3", "scripts/restore.py"]
+command = ["python3", "-I", "scripts/restore.py"]

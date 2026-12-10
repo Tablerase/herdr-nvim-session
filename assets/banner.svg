@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300"
+     viewBox="0 0 1200 300" fill="none" role="img" aria-labelledby="banner-title">
+  <title id="banner-title">Neovim sessions, saved. Resume in Herdr after a close or crash.</title>
+  <style>
+    .bg{fill:#efece5}.panel{fill:#e7e3da}.ghost{fill:#ddd8cc}
+    .ink{fill:#15140f}.muted{fill:#55534a}.accent{fill:#7531cc}
+    .edge{stroke:#cbc5b6}.rule{fill:#cbc5b6}.tile{fill:#faf8f3}
+    .folder{stroke:#535b93}.clock{stroke:#166a60}
+    .headline{font:900 66px Archivo,"Arial Black",system-ui,sans-serif}
+    .mono{font-family:"JetBrains Mono",ui-monospace,monospace}
+    @media (prefers-color-scheme: dark){
+      .bg{fill:#17171a}.panel{fill:#1e1e22}.ghost{fill:#26262b}
+      .ink{fill:#eae8ee}.muted{fill:#b0afb6}.accent{fill:#cba6f7}
+      .edge{stroke:#35353d}.rule{fill:#35353d}.tile{fill:#f4f1e9}
+      .folder{stroke:#cad3f5}.clock{stroke:#8bd5ca}
+    }
+  </style>
+  <defs>
+    <clipPath id="watermark-clip"><rect x="782" width="418" height="300"/></clipPath>
+    <clipPath id="tile-clip"><rect x="685" y="96" width="117.12" height="117.12" rx="9.76"/></clipPath>
+    <linearGradient id="blue" x1="0" y1="69" x2="0" y2="237" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#16b0ed" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#0f59b2" stop-opacity=".837"/>
+    </linearGradient>
+    <linearGradient id="green" x1="0" y1="69" x2="0" y2="237" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7db643"/>
+      <stop offset="1" stop-color="#367533"/>
+    </linearGradient>
+    <linearGradient id="cross" x1="0" y1="69" x2="0" y2="237" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#88c649" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#439240" stop-opacity=".84"/>
+    </linearGradient>
+    <g id="neovim">
+      <path fill="url(#blue)" d="M932 105.05 967.532 69v167.619L932 200.985z"/>
+      <path fill="url(#green)" d="M1069.3 105.375 1033.32 69l.73 167.619 35.49-35.638z"/>
+      <path fill="url(#cross)" d="m967.528 69.23 92.382 141.645-25.85 25.974-92.432-141.331z"/>
+      <path fill="#000" opacity=".13" d="m967.532 134.581-.049 5.565-28.377-42.202 2.628-2.696z"/>
+    </g>
+    <path id="ram" d="M999.323 39.495c-14.9 3.812-34.535 15.593-41.465 24.717-2.425 3.234-3.003 4.851-2.425 7.276 1.039 4.39 17.787 20.56 22.984 22.177 3.696 1.27 4.736 1.039 12.012-2.657 19.751-9.933 40.891-8.085 54.861 4.967 17.33 15.938 17.33 43.774 0 59.02-12.36 10.972-32.11 10.857-44.58-.231l-5.314-4.62-1.271 3.349c-1.848 4.62-1.617 14.092.462 18.942 6.933 16.633 30.493 25.642 52.203 20.098 41.58-10.627 64.57-57.058 49.67-100.254-4.16-11.897-9.36-19.982-20.21-30.839-8.2-8.316-11.55-10.741-20.79-15.246-6.01-3.003-14.67-6.237-19.29-7.161-11.09-2.425-26.57-2.31-36.847.462m-70.571 1.733c-13.398 3.695-25.525 12.474-31.531 22.984-1.964 3.234-3.465 6.237-3.465 6.699s2.31-.115 5.197-1.386c7.623-3.234 25.41-7.854 33.957-8.778 7.392-.809 7.508-.809 15.824-9.586 4.62-4.736 8.2-8.894 7.969-9.125s-2.425-.924-4.851-1.501c-6.352-1.386-16.17-1.155-23.1.693m3.35 35.458c-18.365 2.541-45.045 14.091-64.565 27.835-34.534 24.255-67.567 69.301-70.339 95.634-1.386 13.63 4.62 28.991 14.437 36.729 11.088 8.778 20.559 11.319 49.203 13.399 12.705.923 25.872 2.425 29.337 3.349 14.438 3.927 26.565 13.282 31.416 24.371 1.271 2.771 2.772 9.355 3.465 14.668 2.31 19.635 7.508 31.3 19.173 43.197 3.927 4.042 7.277 7.507 7.277 7.738 0 .116-1.155 3.119-2.541 6.584-3.35 8.778-4.274 29.914-1.617 40.425 4.851 19.635 18.249 36.729 35.92 45.853 5.082 2.657 11.319 5.313 13.86 6.006s5.202 1.617 5.892 2.079c.58.578 1.73 5.544 2.54 11.088.69 5.544 1.62 10.626 1.96 11.204.47.693 47.94 1.155 130.63 1.155h129.83V101.98l-6.36 2.195c-9.7 3.349-16.51 7.854-26.79 17.787l-9.59 9.009-6.24-5.66c-12.82-11.781-26.91-17.44-45.16-18.48-13.05-.693-22.98 1.155-34.42 6.237l-6.93 3.119-3-3.927c-4.27-5.891-13.86-15.477-14.67-14.784-.34.462 0 3.927.81 7.738 1.96 10.28.81 30.954-2.42 41.118-11.9 37.884-43.55 62.948-79.47 62.948-18.59 0-31.53-4.736-43.08-15.824-4.273-4.042-7.623-8.662-9.817-13.397-9.125-19.982-.924-47.009 14.322-47.009 5.085 0 7.855 1.617 13.515 7.623 8.55 9.009 19.29 9.471 27.49 1.039 6.93-7.161 8.31-16.978 3.81-26.68-4.85-10.395-13.86-15.015-27.49-14.091-5.78.462-9.82 1.617-15.131 4.273-10.279 5.198-14.091 6.006-20.328 4.621-10.626-2.311-30.261-18.827-34.881-29.222-1.27-2.888-2.425-5.198-2.541-5.198-.115.116-3.465.694-7.507 1.271m-29.568 58.327c13.282 10.164 14.899 11.781 15.246 15.131.231 2.079-.231 4.62-1.04 5.659-.808.924-7.969 6.353-15.939 12.128-11.896 8.431-15.015 10.164-17.44 9.586-4.043-.923-5.891-3.927-5.544-8.547.346-3.58 1.386-4.85 9.586-10.626 5.082-3.58 9.24-7.045 9.471-7.623.116-.462-3.465-3.58-7.969-6.699-4.505-3.234-8.894-6.467-9.818-7.276-2.079-2.195-1.848-8.316.462-10.857 3.696-4.043 7.277-2.657 22.985 9.124m60.984 10.164c2.656 2.772 3.234 6.007 1.617 9.471l-1.502 3.234-16.285.347c-15.015.231-16.401.115-18.249-1.963-2.657-3.004-2.772-7.624-.116-10.511 1.848-2.079 3.696-2.31 17.441-2.31 12.127 0 15.708.347 17.094 1.732"/>
+    <g id="clock-shape">
+      <circle r="16"/>
+      <path d="M0-8v8h5"/>
+    </g>
+  </defs>
+
+  <rect class="bg edge" x=".5" y=".5" width="1199" height="299"/>
+  <g clip-path="url(#watermark-clip)"><use href="#ram" class="ghost"/></g>
+
+  <rect class="accent" x="64" y="45" width="42" height="1"/>
+  <text class="mono accent" x="121" y="50" font-size="12" letter-spacing="2.9">HERDR TUI PLUGIN</text>
+  <text class="headline ink" x="64" y="124" textLength="220" lengthAdjust="spacingAndGlyphs">Neovim</text>
+  <text class="headline accent" x="64" y="190" textLength="466" lengthAdjust="spacingAndGlyphs">sessions, saved.</text>
+  <rect class="bg edge" x="64.5" y="226.5" width="353" height="34"/>
+  <path class="accent" d="m78.95 247.48 2.652-3.094-2.691-3.146h1.365l2.626 3.12-2.626 3.12z"/>
+  <text class="mono ink" x="100" y="248" font-size="13">Resume in Herdr after a close or crash.</text>
+
+  <rect class="edge" x="580.5" y="35.5" width="555" height="229"/>
+  <rect class="panel" x="581" y="36" width="554" height="29"/>
+  <rect class="rule" x="581" y="65" width="554" height="1"/>
+  <g class="mono" font-size="10" letter-spacing="1.6">
+    <text class="muted" x="594" y="54">NEOVIM SESSION</text>
+    <text class="accent" x="1122" y="54" text-anchor="end">SESSION RESTORED</text>
+  </g>
+
+  <rect class="tile" x="685" y="96" width="117.12" height="117.12" rx="9.76"/>
+  <g clip-path="url(#tile-clip)">
+    <use href="#ram" fill="#000" transform="matrix(.22752 0 0 .23943 527.50646 101.06717)"/>
+  </g>
+  <use href="#neovim"/>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path class="folder" stroke-width="4.62" d="M796.383 179.147h-37.09v42.27c0 2.242.956 4.392 2.658 5.978s4.01 2.476 6.417 2.476h32.811m-4.796-50.724h32.485a9.075 8.454 0 0 1 9.075 8.454v2.818m-41.56-11.272v50.724m0-25.362h10.901"/>
+    <use href="#clock-shape" class="clock" x="828.13" y="218.03" stroke-width="4.62"/>
+    <path class="folder" stroke-width="4.76" d="M1059.23 179.23h35.38a7.07 7.07 0 0 1 7.07 7.07v2.36m-35.38 33.03h-18.87a7.08 7.08 0 0 1-7.08-7.08v-40.1a4.72 4.72 0 0 1 4.72-4.72h23.58a4.72 4.72 0 0 1 4.72 4.72v4.72"/>
+    <use href="#clock-shape" class="clock" x="1094.61" y="214.61" stroke-width="4.76"/>
+  </g>
+  <use href="#neovim" transform="matrix(.15667 0 0 .15308 619.92544 181.73461)"/>
+  <path class="accent" d="M819 148.2h99v1.6h-99zm-.566.234 5.09-5.09 1.133 1.132-4.526 4.524 4.526 4.525-1.132 1.132-5.091-5.091zm100.132 1.132-5.09 5.09-1.134-1.132 4.527-4.524-4.527-4.525 1.133-1.132 5.09 5.091z"/>
+  <g class="mono ink" font-size="10" letter-spacing="2" text-anchor="middle">
+    <text x="735" y="250">HERDR TUI</text>
+    <text x="1004" y="250">NEOVIM</text>
+  </g>
+</svg>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/restore.py (Linux & macOS process helpers + mock socket server)."""
+"""Unit and security regression tests for scripts/restore.py."""
 
 import hashlib
 import json
@@ -29,9 +29,19 @@ class TestStateDirAndCommands(unittest.TestCase):
                 Path("/custom/state") / expected_hash,
             )
 
+        # Reject relative or newline-tainted HERDR_NVIM_STATE_DIR
         with mock.patch.dict(
             os.environ,
-            {"HERDR_NVIM_STATE_DIR": "", "XDG_STATE_HOME": "/tmp/xdg-state"},
+            {"HERDR_NVIM_STATE_DIR": "relative/path", "XDG_STATE_HOME": "/tmp/xdg-state"},
+            clear=False,
+        ):
+            self.assertEqual(
+                restore.state_dir_for_socket(sock),
+                Path("/tmp/xdg-state/nvim/herdr-nvim") / expected_hash,
+            )
+        with mock.patch.dict(
+            os.environ,
+            {"HERDR_NVIM_STATE_DIR": "/tmp/bad\npayload", "XDG_STATE_HOME": "/tmp/xdg-state"},
             clear=False,
         ):
             self.assertEqual(
@@ -49,7 +59,7 @@ class TestStateDirAndCommands(unittest.TestCase):
                 Path.home() / ".local/state/nvim/herdr-nvim" / expected_hash,
             )
 
-    def test_build_restore_command(self):
+    def test_build_restore_command_and_quoting(self):
         with tempfile.TemporaryDirectory() as tmp:
             dir_a = Path(tmp) / "proj a"
             dir_b = Path(tmp) / "proj b"
@@ -66,7 +76,7 @@ class TestStateDirAndCommands(unittest.TestCase):
                 {"cwd": str(dir_a), "session_file": "/tmp/s.vim", "open_dir": False},
                 str(dir_b),
             )
-            self.assertEqual(cmd_diff, f" cd '{dir_a}' && HERDR_NVIM_RESTORE=1 nvim")
+            self.assertEqual(cmd_diff, f" cd -- '{os.path.realpath(dir_a)}' && HERDR_NVIM_RESTORE=1 nvim")
 
             cmd_dir = restore.build_restore_command(
                 {"cwd": str(dir_a), "session_file": None, "open_dir": True},
@@ -74,6 +84,35 @@ class TestStateDirAndCommands(unittest.TestCase):
             )
             self.assertEqual(cmd_dir, " HERDR_NVIM_RESTORE=1 nvim .")
             self.assertTrue(cmd_dir.startswith(" "))
+
+    def test_rejects_control_chars_in_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ["\x03", "\n", "\r", "\x1b", "\x7f"]:
+                bad_dir = Path(tmp) / f"evil{bad}dir"
+                bad_dir.mkdir()
+                cmd = restore.build_restore_command(
+                    {"cwd": str(bad_dir), "session_file": "/tmp/s.vim", "open_dir": False},
+                    tmp,
+                )
+                # Control-character cwd must NOT be injected into PTY
+                self.assertEqual(cmd, " HERDR_NVIM_RESTORE=1 nvim")
+
+    def test_fish_quoting_escapes_backslash_and_single_quote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tricky = Path(tmp) / r"a\'b;echo pwned"
+            tricky.mkdir()
+            cmd = restore.build_restore_command(
+                {"cwd": str(tricky), "session_file": "/tmp/s.vim", "open_dir": False},
+                tmp,
+                shell_name="fish",
+            )
+            real = os.path.realpath(tricky)
+            expected_quoted = "'" + real.replace("\\", "\\\\").replace("'", "\\'") + "'"
+            self.assertEqual(cmd, f" cd -- {expected_quoted} && HERDR_NVIM_RESTORE=1 nvim")
+
+    def test_unsupported_shell_raises(self):
+        with self.assertRaises(ValueError):
+            restore.build_restore_command({"cwd": "/tmp"}, "/tmp", shell_name="csh")
 
 
 class TestProcessParsing(unittest.TestCase):
@@ -93,9 +132,6 @@ class TestProcessParsing(unittest.TestCase):
 
     def test_macos_ps_fallbacks_mocked(self):
         with mock.patch.object(restore.sys, "platform", "darwin"):
-            with mock.patch.object(restore, "_run_ps", return_value="  4242\n"):
-                self.assertEqual(restore.read_proc_pgrp(100), 4242)
-
             with mock.patch.object(restore, "_run_ps", return_value="  1\n  100\n"):
                 self.assertTrue(restore.shell_has_children(100))
 
@@ -112,12 +148,20 @@ class TestProcessParsing(unittest.TestCase):
         self.assertGreater(pgrp, 0)
         comm = restore.proc_comm(pid)
         self.assertTrue(len(comm) > 0)
+        self.assertIsNone(restore.read_proc_pgrp(True))  # type: ignore[arg-type]
+        self.assertIsNone(restore.read_proc_pgrp(-1))
 
 
 class MockHerdrServer:
     """In-process Unix domain socket mock implementing Herdr JSON-RPC methods."""
 
-    def __init__(self, sock_path: Path, panes: list[dict], proc_infos: dict[str, dict], reads: dict[str, str]):
+    def __init__(
+        self,
+        sock_path: Path,
+        panes: list[dict],
+        proc_infos: dict[str, dict],
+        reads: dict[str, str | Exception],
+    ):
         self.sock_path = sock_path
         self.panes = panes
         self.proc_infos = proc_infos
@@ -160,22 +204,58 @@ class MockHerdrServer:
                 method = req["method"]
                 params = req.get("params", {})
                 if method == "session.snapshot":
-                    result = {"type": "session_snapshot", "snapshot": {"panes": self.panes}}
+                    resp = {"id": req_id, "result": {"type": "session_snapshot", "snapshot": {"panes": self.panes}}}
+                elif method == "pane.get":
+                    pid = params["pane_id"]
+                    pane = next((p for p in self.panes if p["pane_id"] == pid), None)
+                    resp = {"id": req_id, "result": {"type": "pane_info", "pane": pane}}
                 elif method == "pane.process_info":
                     pid = params["pane_id"]
-                    result = {"type": "pane_process_info", "process_info": self.proc_infos[pid]}
+                    resp = {"id": req_id, "result": {"type": "pane_process_info", "process_info": self.proc_infos[pid]}}
                 elif method == "pane.read":
                     pid = params["pane_id"]
-                    result = {"type": "pane_read", "read": {"pane_id": pid, "text": self.reads.get(pid, "")}}
+                    val = self.reads.get(pid, "")
+                    if isinstance(val, Exception):
+                        resp = {"id": req_id, "error": {"code": "read_err", "message": str(val)}}
+                    else:
+                        resp = {"id": req_id, "result": {"type": "pane_read", "read": {"pane_id": pid, "text": val}}}
                 elif method == "pane.send_input":
                     self.sent_inputs.append(params)
-                    result = {"type": "ok"}
+                    resp = {"id": req_id, "result": {"type": "ok"}}
                 else:
-                    result = {"type": "ok"}
-                conn.sendall((json.dumps({"id": req_id, "result": result}) + "\n").encode())
+                    resp = {"id": req_id, "result": {"type": "ok"}}
+                conn.sendall((json.dumps(resp) + "\n").encode())
 
 
 class TestRestoreSessionMock(unittest.TestCase):
+    def _write_pane(
+        self,
+        state_dir: Path,
+        sock_path: Path,
+        pane_id: str,
+        proj_dir: Path,
+        *,
+        session_file: str | None = None,
+        stem_override: str | None = None,
+    ) -> tuple[Path, Path]:
+        key = stem_override or restore.pane_key_for_id(pane_id)
+        meta = state_dir / f"{key}.json"
+        vim = state_dir / f"{key}.vim"
+        vim.write_text("let SessionLoad = 1\n", encoding="utf-8")
+        meta.write_text(
+            json.dumps(
+                {
+                    "pane_id": pane_id,
+                    "socket_path": str(sock_path),
+                    "cwd": str(proj_dir),
+                    "session_file": session_file if session_file is not None else str(vim),
+                    "open_dir": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return meta, vim
+
     def test_empty_state_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             res = restore.restore_session(str(Path(tmp) / "missing.sock"), state_dir=Path(tmp) / "state")
@@ -187,43 +267,42 @@ class TestRestoreSessionMock(unittest.TestCase):
             sock_path = tmp_path / "herdr.sock"
             sock_hash = hashlib.sha256(str(sock_path).encode()).hexdigest()
             state_dir = tmp_path / "state" / sock_hash
-            state_dir.mkdir(parents=True)
+            state_dir.mkdir(parents=True, mode=0o700)
 
             proj_dir = tmp_path / "proj"
             proj_dir.mkdir()
 
-            def write_pane(pane_id: str, session_file: str | None = None, open_dir: bool = False):
-                key = pane_id.replace(":", "_")
-                meta = state_dir / f"{key}.json"
-                vim = state_dir / f"{key}.vim"
-                if session_file:
-                    Path(session_file).write_text("let SessionLoad = 1\n", encoding="utf-8")
-                else:
-                    vim.write_text("let SessionLoad = 1\n", encoding="utf-8")
-                meta.write_text(
-                    json.dumps(
-                        {
-                            "pane_id": pane_id,
-                            "socket_path": str(sock_path),
-                            "cwd": str(proj_dir),
-                            "session_file": session_file,
-                            "open_dir": open_dir,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
+            # Outside victim file that must NEVER be deleted even if crafted in session_file
+            victim = tmp_path / "victim.txt"
+            victim.write_text("do not delete", encoding="utf-8")
 
-            write_pane("w1:p1", session_file=str(state_dir / "w1_p1.vim"))
-            write_pane("w1:p2", session_file=str(state_dir / "w1_p2.vim"))
-            write_pane("w1:p3", session_file=str(state_dir / "w1_p3.vim"))
-            write_pane("w1:p4", session_file=str(state_dir / "w1_p4.vim"))
-            write_pane("w1:p99", session_file=str(state_dir / "w1_p99.vim"))
+            self._write_pane(state_dir, sock_path, "w1:p1", proj_dir)
+            self._write_pane(state_dir, sock_path, "w1:p2", proj_dir)
+            self._write_pane(state_dir, sock_path, "w1:p3", proj_dir)
+            self._write_pane(state_dir, sock_path, "w1:p4", proj_dir)
+            # Non-shell foreground process (exec sudo / python3) must be treated as busy
+            self._write_pane(state_dir, sock_path, "w1:p5", proj_dir)
+            # Pane whose pane.read errors must fail closed (never fallback-inject)
+            self._write_pane(state_dir, sock_path, "w1:p6", proj_dir)
+            # Stale closed pane with crafted external session_file
+            p99_meta, p99_vim = self._write_pane(
+                state_dir, sock_path, "w1:p99", proj_dir, session_file=str(victim)
+            )
+            # Hijacked filename whose stem doesn't match sha256(pane_id) must be ignored
+            hijack_meta, _ = self._write_pane(
+                state_dir, sock_path, "w1:p1", proj_dir, stem_override="zzz_hijack"
+            )
+            hijack_meta.write_text(
+                json.dumps({"pane_id": "w1:p1", "cwd": "/tmp/wrong"}), encoding="utf-8"
+            )
 
             panes = [
                 {"pane_id": "w1:p1", "cwd": str(proj_dir)},
                 {"pane_id": "w1:p2", "cwd": str(proj_dir), "agent": "agy"},
                 {"pane_id": "w1:p3", "cwd": str(proj_dir)},
                 {"pane_id": "w1:p4", "cwd": str(proj_dir)},
+                {"pane_id": "w1:p5", "cwd": str(proj_dir)},
+                {"pane_id": "w1:p6", "cwd": str(proj_dir)},
             ]
             proc_infos = {
                 "w1:p1": {
@@ -244,8 +323,24 @@ class TestRestoreSessionMock(unittest.TestCase):
                     "foreground_process_group_id": 2004,
                     "foreground_processes": [{"pid": 2004, "name": "python3", "argv": ["python3"]}],
                 },
+                "w1:p5": {
+                    "pane_id": "w1:p5",
+                    "shell_pid": 1005,
+                    "foreground_process_group_id": 1005,
+                    "foreground_processes": [{"pid": 1005, "name": "sudo", "argv": ["sudo", "-i"]}],
+                },
+                "w1:p6": {
+                    "pane_id": "w1:p6",
+                    "shell_pid": 1006,
+                    "foreground_process_group_id": 1006,
+                    "foreground_processes": [{"pid": 1006, "name": "bash", "argv": ["/bin/bash"]}],
+                },
             }
-            reads = {"w1:p1": "$ "}
+            reads: dict[str, str | Exception] = {
+                "w1:p1": "$ ",
+                "w1:p5": "# ",
+                "w1:p6": RuntimeError("read failed"),
+            }
 
             server = MockHerdrServer(sock_path, panes, proc_infos, reads)
             server.start()
@@ -253,6 +348,7 @@ class TestRestoreSessionMock(unittest.TestCase):
                 with (
                     mock.patch.object(restore, "read_proc_pgrp", side_effect=lambda pid: pid),
                     mock.patch.object(restore, "shell_has_children", return_value=False),
+                    mock.patch.object(restore, "proc_comm", side_effect=lambda pid: "sudo" if pid == 1005 else "bash"),
                 ):
                     result = restore.restore_session(
                         str(sock_path),
@@ -268,14 +364,32 @@ class TestRestoreSessionMock(unittest.TestCase):
             self.assertEqual(result["status"], "ok")
             self.assertEqual(result["restored"], ["w1:p1"])
             self.assertEqual(result["already_running"], ["w1:p3"])
-            self.assertEqual(result["skipped_busy"], ["w1:p4"])
+            self.assertEqual(result["skipped_busy"], ["w1:p4", "w1:p5", "w1:p6"])
             self.assertEqual(result["skipped_agents"], ["w1:p2"])
             self.assertEqual(result["pruned"], ["w1:p99"])
-            self.assertFalse((state_dir / "w1_p99.json").exists())
-            self.assertFalse((state_dir / "w1_p99.vim").exists())
+            self.assertFalse(p99_meta.exists())
+            self.assertFalse(p99_vim.exists())
+            # Victim external file MUST survive
+            self.assertTrue(victim.exists())
             self.assertEqual(len(server.sent_inputs), 1)
             self.assertEqual(server.sent_inputs[0]["pane_id"], "w1:p1")
             self.assertEqual(server.sent_inputs[0]["text"], " HERDR_NVIM_RESTORE=1 nvim")
+
+    def test_refuses_symlink_json_and_world_writable_state_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            state_dir.mkdir(mode=0o700)
+            target = tmp_path / "real.json"
+            target.write_text('{"pane_id": "w1:p1"}', encoding="utf-8")
+            link = state_dir / f"{restore.pane_key_for_id('w1:p1')}.json"
+            link.symlink_to(target)
+
+            self.assertEqual(restore.load_saved_panes(state_dir), {})
+
+            os.chmod(state_dir, 0o777)
+            self.assertFalse(restore.is_safe_dir(state_dir))
+            self.assertEqual(restore.load_saved_panes(state_dir), {})
 
 
 if __name__ == "__main__":
