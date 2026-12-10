@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Safe, option-based uninstaller for herdr-nvim-session (Linux & macOS)."""
+"""Safe, option-based uninstaller for herdr-nvim-session (Linux & macOS).
+
+Uses allowlist-only file matching and empty-only directory removal so foreign
+user files can never be deleted even when custom directories are supplied.
+"""
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -12,7 +18,12 @@ from pathlib import Path
 
 PLUGIN_ID = "tablerase.herdr-nvim-session"
 MAX_SCAN_FILE_BYTES = 1_048_576
+MAX_JSON_BYTES = 65_536
+MAX_VIM_BYTES = 2_097_152
 HERDR_TIMEOUT_S = 15.0
+
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+TMP_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:json|vim)\.tmp\.[0-9a-zA-Z_]+$")
 
 
 def default_state_dir() -> Path:
@@ -40,7 +51,7 @@ def _forbidden_roots() -> set[Path]:
     home = Path.home().resolve()
     xdg_state = Path(os.environ.get("XDG_STATE_HOME") or (home / ".local" / "state"))
     xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
-    roots = {
+    return {
         Path("/").resolve(),
         home,
         Path.cwd().resolve(),
@@ -51,7 +62,6 @@ def _forbidden_roots() -> set[Path]:
         (xdg_cfg / "nvim").resolve(),
         (xdg_cfg / "herdr").resolve(),
     }
-    return roots
 
 
 def validate_deletable_dir(
@@ -60,7 +70,7 @@ def validate_deletable_dir(
     expected_parent: Path | None = None,
     expected_name: str | None = None,
 ) -> tuple[bool, str]:
-    """Ensure target is a real, non-symlink directory safe for recursive deletion."""
+    """Ensure target is a real, non-symlink directory safe for cleanup."""
     if target.is_symlink():
         return (False, f"refusing symlink deletion target: {target}")
     if not target.exists():
@@ -87,6 +97,150 @@ def validate_deletable_dir(
         return (False, f"refusing unexpected directory name {resolved.name!r} (expected {expected_name!r})")
 
     return (True, "")
+
+
+def _read_owned_regular_bytes(path: Path, max_bytes: int) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return None
+        if st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(16384, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > max_bytes:
+            return None
+        return raw
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def is_plugin_json_file(path: Path) -> bool:
+    """Verify path is a non-symlink regular file matching herdr-nvim-session JSON metadata."""
+    if not HEX64_RE.match(path.stem) or path.suffix != ".json":
+        return False
+    raw = _read_owned_regular_bytes(path, MAX_JSON_BYTES)
+    if raw is None:
+        return False
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    pane_id = data.get("pane_id")
+    socket_path = data.get("socket_path")
+    if not isinstance(pane_id, str) or not pane_id or not isinstance(socket_path, str) or not socket_path:
+        return False
+    expected_stem = hashlib.sha256(pane_id.encode("utf-8")).hexdigest()
+    return path.stem == expected_stem
+
+
+def is_plugin_vim_session_file(path: Path) -> bool:
+    """Verify path is a non-symlink regular Neovim :mksession file."""
+    if not HEX64_RE.match(path.stem) or path.suffix != ".vim":
+        return False
+    raw = _read_owned_regular_bytes(path, MAX_VIM_BYTES)
+    if raw is None:
+        return False
+    first_line = raw.split(b"\n", 1)[0].rstrip(b"\r")
+    return first_line == b"let SessionLoad = 1"
+
+
+def is_plugin_tmp_file(path: Path) -> bool:
+    """Verify path is a non-symlink regular temp file written by herdr-nvim-session."""
+    if not TMP_NAME_RE.match(path.name):
+        return False
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    return True
+
+
+def collect_state_cleanup_items(state_dir: Path) -> tuple[list[Path], list[Path], list[Path]]:
+    """Collect ONLY verified plugin artifacts inside state_dir.
+
+    Returns (files_to_delete, subdirs_to_rmdir, skipped_foreign_entries).
+    """
+    files_to_delete: list[Path] = []
+    subdirs_to_rmdir: list[Path] = []
+    skipped_foreign: list[Path] = []
+
+    if not state_dir.exists() or state_dir.is_symlink() or not state_dir.is_dir():
+        return (files_to_delete, subdirs_to_rmdir, skipped_foreign)
+
+    try:
+        top_entries = sorted(state_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return (files_to_delete, subdirs_to_rmdir, skipped_foreign)
+
+    for child in top_entries:
+        try:
+            st = child.lstat()
+        except OSError:
+            skipped_foreign.append(child)
+            continue
+
+        is_socket_dir = stat.S_ISDIR(st.st_mode) and bool(HEX64_RE.match(child.name))
+        is_cwd_dir = stat.S_ISDIR(st.st_mode) and child.name == "cwd"
+        if not (is_socket_dir or is_cwd_dir):
+            skipped_foreign.append(child)
+            continue
+
+        try:
+            inner_entries = sorted(child.iterdir(), key=lambda p: p.name)
+        except OSError:
+            skipped_foreign.append(child)
+            continue
+
+        for entry in inner_entries:
+            try:
+                est = entry.lstat()
+            except OSError:
+                skipped_foreign.append(entry)
+                continue
+            if not stat.S_ISREG(est.st_mode):
+                skipped_foreign.append(entry)
+                continue
+
+            if is_socket_dir and (
+                is_plugin_json_file(entry)
+                or is_plugin_vim_session_file(entry)
+                or is_plugin_tmp_file(entry)
+            ):
+                files_to_delete.append(entry)
+            elif is_cwd_dir and (is_plugin_vim_session_file(entry) or is_plugin_tmp_file(entry)):
+                files_to_delete.append(entry)
+            else:
+                skipped_foreign.append(entry)
+
+        subdirs_to_rmdir.append(child)
+
+    return (files_to_delete, subdirs_to_rmdir, skipped_foreign)
 
 
 def detect_herdr_plugin_mode(herdr_bin: str | None = "herdr") -> str | None:
@@ -122,8 +276,7 @@ def find_nvim_config_references(nvim_config_dir: Path) -> list[Path]:
 
     candidates: list[Path] = []
     for top in ("init.lua", "init.vim"):
-        p = nvim_config_dir / top
-        candidates.append(p)
+        candidates.append(nvim_config_dir / top)
 
     for sub in ("lua", "plugin"):
         sub_dir = nvim_config_dir / sub
@@ -162,7 +315,7 @@ def build_plan(
     herdr_config_dir: Path,
     nvim_references: list[Path],
 ) -> dict:
-    """Compute a structured uninstall plan and validate any deletion targets."""
+    """Compute a structured uninstall plan and validate any cleanup targets."""
     if keep_herdr_plugin or plugin_mode is None:
         herdr_action = "skip"
     elif plugin_mode == "local":
@@ -171,13 +324,18 @@ def build_plan(
         herdr_action = "uninstall"
 
     remove_state: Path | None = None
+    state_files: list[Path] = []
+    state_subdirs: list[Path] = []
+    skipped_foreign: list[Path] = []
     remove_cfg: Path | None = None
+
     if purge_state:
         if state_dir.exists() or state_dir.is_symlink():
             ok, reason = validate_deletable_dir(state_dir)
             if not ok:
                 raise ValueError(reason)
             remove_state = state_dir
+            state_files, state_subdirs, skipped_foreign = collect_state_cleanup_items(state_dir)
         if plugin_config_dir.exists() or plugin_config_dir.is_symlink():
             ok, reason = validate_deletable_dir(
                 plugin_config_dir,
@@ -193,6 +351,9 @@ def build_plan(
         "plugin_mode": plugin_mode,
         "herdr_action": herdr_action,
         "remove_state_dir": remove_state,
+        "state_files_to_delete": state_files,
+        "state_subdirs_to_rmdir": state_subdirs,
+        "skipped_foreign_entries": skipped_foreign,
         "remove_plugin_config_dir": remove_cfg,
         "state_dir": state_dir,
         "plugin_config_dir": plugin_config_dir,
@@ -214,14 +375,22 @@ def format_plan(plan: dict) -> str:
         lines.append(f"  - Herdr plugin: skip ({reason})")
 
     if plan["remove_state_dir"] is not None:
-        lines.append(f"  - Delete saved state: {plan['remove_state_dir']}")
+        count = len(plan["state_files_to_delete"])
+        lines.append(
+            f"  - Delete {count} plugin session file(s) under {plan['remove_state_dir']} "
+            "(non-plugin files are never touched)"
+        )
+        if plan["skipped_foreign_entries"]:
+            lines.append("  - Preserved non-plugin entries inside state dir:")
+            for entry in plan["skipped_foreign_entries"]:
+                lines.append(f"      * {entry}")
     elif plan["state_dir"].exists():
         lines.append(f"  - Keep saved state: {plan['state_dir']}")
     else:
         lines.append(f"  - Saved state: absent ({plan['state_dir']})")
 
     if plan["remove_plugin_config_dir"] is not None:
-        lines.append(f"  - Delete plugin config dir: {plan['remove_plugin_config_dir']}")
+        lines.append(f"  - Remove plugin config dir only if empty: {plan['remove_plugin_config_dir']}")
     elif plan["plugin_config_dir"].exists():
         lines.append(f"  - Keep plugin config dir: {plan['plugin_config_dir']}")
 
@@ -253,8 +422,30 @@ def prompt_yes_no(question: str, *, default_yes: bool) -> bool:
             return False
 
 
+def _unlink_regular_only(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _rmdir_if_empty(path: Path) -> bool:
+    try:
+        os.rmdir(path)
+        return True
+    except OSError:
+        return False
+
+
 def execute_plan(plan: dict, *, herdr_bin: str = "herdr") -> list[str]:
-    """Apply the confirmed uninstall actions and return a summary list."""
+    """Apply confirmed uninstall actions using allowlist-only file unlinking."""
     actions_done: list[str] = []
 
     if plan["herdr_action"] in {"unlink", "uninstall"}:
@@ -274,8 +465,20 @@ def execute_plan(plan: dict, *, herdr_bin: str = "herdr") -> list[str]:
         ok, reason = validate_deletable_dir(state_target)
         if not ok:
             raise ValueError(reason)
-        shutil.rmtree(state_target)
-        actions_done.append(f"removed {state_target}")
+
+        deleted_count = 0
+        for file_path in plan["state_files_to_delete"]:
+            if _unlink_regular_only(file_path):
+                deleted_count += 1
+        if deleted_count:
+            actions_done.append(f"deleted {deleted_count} plugin session file(s) under {state_target}")
+
+        for subdir in plan["state_subdirs_to_rmdir"]:
+            _rmdir_if_empty(subdir)
+        if _rmdir_if_empty(state_target):
+            actions_done.append(f"removed empty directory {state_target}")
+        elif state_target.exists():
+            actions_done.append(f"preserved non-empty directory {state_target} (contains non-plugin files)")
 
     cfg_target = plan["remove_plugin_config_dir"]
     if cfg_target is not None and (cfg_target.exists() or cfg_target.is_symlink()):
@@ -286,8 +489,10 @@ def execute_plan(plan: dict, *, herdr_bin: str = "herdr") -> list[str]:
         )
         if not ok:
             raise ValueError(reason)
-        shutil.rmtree(cfg_target)
-        actions_done.append(f"removed {cfg_target}")
+        if _rmdir_if_empty(cfg_target):
+            actions_done.append(f"removed empty directory {cfg_target}")
+        else:
+            actions_done.append(f"preserved non-empty directory {cfg_target} (contains user files)")
 
     return actions_done
 
@@ -313,7 +518,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--purge-state",
         dest="purge_state",
         action="store_true",
-        help="Also delete saved Neovim pane state and Herdr plugin config directory.",
+        help="Also delete verified plugin session files and remove empty plugin dirs.",
     )
     purge_group.add_argument(
         "--keep-state",
@@ -402,7 +607,7 @@ def run_uninstall(
                 if plugin_cfg_dir.exists():
                     targets_desc.append(str(plugin_cfg_dir))
                 purge_state = prompt_yes_no(
-                    f"Also delete saved session state & plugin config ({', '.join(targets_desc)})?",
+                    f"Also delete verified plugin session files in ({', '.join(targets_desc)})?",
                     default_yes=False,
                 )
 

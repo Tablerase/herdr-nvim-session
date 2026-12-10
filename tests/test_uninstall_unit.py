@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Unit and security regression tests for scripts/uninstall.py."""
+"""Unit and safety regression tests for scripts/uninstall.py."""
 
 import contextlib
+import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -77,10 +79,33 @@ class TestFindNvimReferences(unittest.TestCase):
 
 
 class TestUninstallExecution(unittest.TestCase):
+    def _write_valid_plugin_artifacts(self, state_dir: Path) -> tuple[Path, Path, Path]:
+        sock_path = "/tmp/test/herdr.sock"
+        sock_hash = hashlib.sha256(sock_path.encode("utf-8")).hexdigest()
+        pane_id = "w1:p1"
+        pane_hash = hashlib.sha256(pane_id.encode("utf-8")).hexdigest()
+        cwd_hash = hashlib.sha256(b"/tmp/proj").hexdigest()
+
+        sock_dir = state_dir / sock_hash
+        sock_dir.mkdir(parents=True)
+        meta = sock_dir / f"{pane_hash}.json"
+        meta.write_text(
+            json.dumps({"pane_id": pane_id, "socket_path": sock_path, "cwd": "/tmp/proj"}),
+            encoding="utf-8",
+        )
+        pane_vim = sock_dir / f"{pane_hash}.vim"
+        pane_vim.write_text("let SessionLoad = 1\nset shortmess+=aoO\n", encoding="utf-8")
+
+        cwd_dir = state_dir / "cwd"
+        cwd_dir.mkdir(parents=True)
+        cwd_vim = cwd_dir / f"{cwd_hash}.vim"
+        cwd_vim.write_text("let SessionLoad = 1\n", encoding="utf-8")
+
+        return meta, pane_vim, cwd_vim
+
     def _setup_fixture(self, tmp: Path) -> dict[str, Path]:
         state_dir = tmp / "local_state" / "nvim" / "herdr-nvim"
-        (state_dir / "sockhash").mkdir(parents=True)
-        (state_dir / "sockhash" / "w1_p1.json").write_text("{}", encoding="utf-8")
+        meta, pane_vim, cwd_vim = self._write_valid_plugin_artifacts(state_dir)
 
         persistence_dir = tmp / "local_state" / "nvim" / "sessions"
         persistence_dir.mkdir(parents=True)
@@ -95,10 +120,12 @@ class TestUninstallExecution(unittest.TestCase):
         herdr_dir = tmp / "config" / "herdr"
         plugin_cfg_dir = herdr_dir / "plugins" / "config" / uninstall.PLUGIN_ID
         plugin_cfg_dir.mkdir(parents=True)
-        (plugin_cfg_dir / "settings.toml").write_text("# test\n", encoding="utf-8")
 
         return {
             "state_dir": state_dir,
+            "meta": meta,
+            "pane_vim": pane_vim,
+            "cwd_vim": cwd_vim,
             "persistence_dir": persistence_dir,
             "persistence_session": persistence_session,
             "nvim_dir": nvim_dir,
@@ -116,6 +143,10 @@ class TestUninstallExecution(unittest.TestCase):
             "--herdr-config-dir",
             str(fx["herdr_dir"]),
         ]
+
+    def test_no_rmtree_anywhere_in_uninstaller(self):
+        source = (REPO_ROOT / "scripts" / "uninstall.py").read_text(encoding="utf-8")
+        self.assertNotIn("rmtree", source)
 
     def test_dry_run_makes_no_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,6 +166,7 @@ class TestUninstallExecution(unittest.TestCase):
             self.assertTrue(fx["plugin_cfg_dir"].exists())
             self.assertTrue(fx["spec_file"].exists())
             self.assertIn("unlink tablerase.herdr-nvim-session", stdout.getvalue())
+            self.assertIn("Delete 3 plugin session file(s)", stdout.getvalue())
 
     def test_non_tty_without_yes_or_dry_run_exits_2(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -174,12 +206,14 @@ class TestUninstallExecution(unittest.TestCase):
                         check=True,
                         timeout=uninstall.HERDR_TIMEOUT_S,
                     )
-                    self.assertTrue(fx["state_dir"].exists())
+                    self.assertTrue(fx["meta"].exists())
+                    self.assertTrue(fx["pane_vim"].exists())
+                    self.assertTrue(fx["cwd_vim"].exists())
                     self.assertTrue(fx["plugin_cfg_dir"].exists())
                     self.assertTrue(fx["persistence_session"].exists())
                     self.assertTrue(fx["spec_file"].exists())
 
-    def test_yes_all_purges_state_but_preserves_persistence_sessions(self):
+    def test_yes_all_purges_verified_state_and_empty_dirs_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             fx = self._setup_fixture(Path(tmp))
             stdout = io.StringIO()
@@ -223,6 +257,89 @@ class TestUninstallExecution(unittest.TestCase):
             self.assertFalse(fx["plugin_cfg_dir"].exists())
             self.assertTrue(fx["persistence_session"].exists())
 
+    def test_preserves_foreign_user_files_inside_state_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Simulate user mistakenly pointing --state-dir at a folder containing personal documents!
+            docs_dir = tmp_path / "Documents"
+            docs_dir.mkdir()
+            meta, pane_vim, cwd_vim = self._write_valid_plugin_artifacts(docs_dir)
+
+            notes = docs_dir / "notes.txt"
+            notes.write_text("important personal notes", encoding="utf-8")
+            subdir = docs_dir / "my-project"
+            subdir.mkdir()
+            doc_md = subdir / "doc.md"
+            doc_md.write_text("# important project\n", encoding="utf-8")
+
+            # Foreign 64-hex .vim file WITHOUT 'let SessionLoad = 1' header
+            fake_hex = hashlib.sha256(b"user-script").hexdigest()
+            foreign_vim = docs_dir / "cwd" / f"{fake_hex}.vim"
+            foreign_vim.write_text('" user vimscript, not a session\n', encoding="utf-8")
+
+            # Symlink inside state dir pointing outside
+            outside = tmp_path / "outside.txt"
+            outside.write_text("untouched", encoding="utf-8")
+            sym_inside = docs_dir / "cwd" / "link.vim"
+            sym_inside.symlink_to(outside)
+
+            nvim_dir = tmp_path / "nvim"
+            nvim_dir.mkdir()
+            herdr_dir = tmp_path / "herdr"
+            herdr_dir.mkdir()
+
+            stdout = io.StringIO()
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/herdr"),
+                mock.patch.object(uninstall, "detect_herdr_plugin_mode", return_value=None),
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = uninstall.run_uninstall(
+                    [
+                        "--state-dir",
+                        str(docs_dir),
+                        "--nvim-config-dir",
+                        str(nvim_dir),
+                        "--herdr-config-dir",
+                        str(herdr_dir),
+                        "--yes",
+                        "--all",
+                    ],
+                    is_tty=False,
+                )
+
+            self.assertEqual(rc, 0)
+            # Verified plugin files were removed:
+            self.assertFalse(meta.exists())
+            self.assertFalse(pane_vim.exists())
+            self.assertFalse(cwd_vim.exists())
+            # ALL user files, directories, and symlinks survived untouched:
+            self.assertTrue(docs_dir.exists())
+            self.assertEqual(notes.read_text(encoding="utf-8"), "important personal notes")
+            self.assertEqual(doc_md.read_text(encoding="utf-8"), "# important project\n")
+            self.assertEqual(foreign_vim.read_text(encoding="utf-8"), '" user vimscript, not a session\n')
+            self.assertTrue(sym_inside.is_symlink())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "untouched")
+
+    def test_preserves_non_empty_plugin_config_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = self._setup_fixture(Path(tmp))
+            user_cfg = fx["plugin_cfg_dir"] / "custom.toml"
+            user_cfg.write_text("# user file\n", encoding="utf-8")
+
+            stdout = io.StringIO()
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/herdr"),
+                mock.patch.object(uninstall, "detect_herdr_plugin_mode", return_value=None),
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = uninstall.run_uninstall([*self._base_args(fx), "--yes", "--all"], is_tty=False)
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(fx["plugin_cfg_dir"].exists())
+            self.assertTrue(user_cfg.exists())
+            self.assertIn("preserved non-empty directory", stdout.getvalue())
+
     def test_refuses_unsafe_deletion_paths_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -231,11 +348,9 @@ class TestUninstallExecution(unittest.TestCase):
             outside.mkdir()
             (outside / "keep.txt").write_text("safe", encoding="utf-8")
 
-            # 1. Symlinked state_dir
             sym_state = tmp_path / "sym_state"
             sym_state.symlink_to(outside)
 
-            # 2. Symlinked parent escaping herdr_cfg_dir
             escaped_cfg_parent = tmp_path / "escaped_herdr_cfg"
             escaped_cfg_parent.mkdir()
             (escaped_cfg_parent / "plugins").mkdir()
@@ -272,7 +387,6 @@ class TestUninstallExecution(unittest.TestCase):
                 self.assertEqual(rc, 1, f"Expected refusal for {bad_state}")
             self.assertTrue((outside / "keep.txt").exists())
 
-            # Validate symlinked parent escaping herdr_cfg_dir is rejected
             (outside / uninstall.PLUGIN_ID).mkdir()
             ok, reason = uninstall.validate_deletable_dir(
                 escaped_cfg_parent / "plugins" / "config" / uninstall.PLUGIN_ID,

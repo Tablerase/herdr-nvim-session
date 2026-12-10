@@ -137,7 +137,7 @@ python3 scripts/uninstall.py --yes --all
 python3 scripts/uninstall.py --yes --keep-herdr-plugin --purge-state
 ```
 
-> **Note:** Uninstalling never touches `folke/persistence.nvim`'s own session files under `~/.local/state/nvim/sessions/`.
+> **Note:** `scripts/uninstall.py` never uses recursive `rm -rf`/`rmtree` — it only deletes verified plugin session files (`.json`/`.vim`) and removes directories only when empty, so foreign user files and `folke/persistence.nvim` sessions under `~/.local/state/nvim/sessions/` are never touched.
 
 ## User Commands
 
@@ -150,7 +150,7 @@ python3 scripts/uninstall.py --yes --keep-herdr-plugin --purge-state
 - **Session files execute Vimscript on restore:** Both Neovim's `:source` and `herdr-nvim-session` load `.vim` session files automatically (`auto_restore = true`). State directories are created with mode `0700` and files with `0600` using exclusive atomic writes; symlinks, non-user-owned files, and group/world-writable directories or files are rejected. Keep `state_dir` / `HERDR_NVIM_STATE_DIR` strictly user-private (never point it at a shared or untrusted directory).
 - **Privacy & sensitive editors:** `terminal` and `globals` are stripped from `'sessionoptions'` during saves, nested Neovim (`$NVIM`) is skipped so it cannot clobber or delete the outer pane's state, and privacy invocations (`nvim -n -i NONE`) plus `/dev/shm/` and transient filetypes (`gitcommit`, `crontab`, `sudoers`, `pass`) are ignored.
 - **Shell injection & timing caveats:** `scripts/restore.py` verifies `HERDR_SOCKET_PATH` ownership, inspects only verified supported interactive shells (`bash`, `zsh`, `fish`, `sh`, `dash`, `ksh`), rejects `cwd` values containing control characters, applies shell-specific quoting (including `fish`), and re-verifies pane state right before calling `pane.send_input`. Still, keystroke injection into a live PTY has a brief check/send race if you type at the exact instant of restore, and shell history suppression requires `HISTCONTROL=ignorespace`/`ignoreboth` in Bash or `HIST_IGNORE_SPACE` in Zsh.
-- **Safe uninstallation:** `scripts/uninstall.py` refuses symlinks, root/home/cwd paths, and `folke/persistence.nvim`'s `sessions/` directory even when `--yes --all` is passed.
+- **Safe uninstallation:** `scripts/uninstall.py` never performs recursive directory deletion; it refuses symlinks, root/home/cwd paths, and `folke/persistence.nvim`'s `sessions/` directory, only unlinks verified plugin `.json`/`.vim` session files, and only removes directories when empty.
 
 ## How It Works
 
