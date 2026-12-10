@@ -2,8 +2,12 @@
 
 <img src="./assets/banner.svg" alt="Herdr Nvim Session Banner" title="Herdr Nvim Session Banner" width="100%">
 
-> **Note — Thin Wrapper / Glue Plugin:**
-> `herdr-nvim-session` does **not** reinvent terminal multiplexing or Neovim session storage. It is a small **glue wrapper (~850 lines)** that wires together existing, battle-tested work by other authors so Neovim automatically reopens in its original Herdr panes after a reboot or server restart.
+> [!Note]
+> **Thin Wrapper / Glue Plugin:**
+> `herdr-nvim-session` does **not** reinvent terminal multiplexing or Neovim session storage.
+>
+> It is a small **glue wrapper (~850 lines)** that wires together existing, battle-tested work by other authors
+> so Neovim automatically reopens in its original Herdr panes after a reboot or server restart.
 
 ---
 
