@@ -1,0 +1,121 @@
+# herdr-nvim-session
+
+> **Note — Thin Wrapper / Glue Plugin:**
+> `herdr-nvim-session` does **not** reinvent terminal multiplexing or Neovim session storage. It is a small **glue wrapper (~850 lines)** that wires together existing, battle-tested work by other authors so Neovim automatically reopens in its original Herdr panes after a reboot or server restart.
+
+---
+
+## Built on Others' Work
+
+All of the heavy lifting is done by these upstream projects:
+
+- **[Herdr](https://herdr.dev)** — handles workspaces, tabs, split layouts, working directories, native AI coding agent session resume, and the plugin/Unix-socket API (`session.snapshot`, `pane.process_info`, `pane.read`, `pane.send_input`).
+- **[Neovim](https://neovim.io)** — provides built-in `:mksession!` serialization and exit/signal lifecycle state (`VimEnter`, `VimLeavePre`, `VimLeave`, `v:exiting`).
+- **[`folke/persistence.nvim`](https://github.com/folke/persistence.nvim)** (by Folke Lemaitre, bundled with **[LazyVim](https://www.lazyvim.org/)**) — handles directory- and Git-branch-aware session management whenever installed. (When absent, `herdr-nvim-session` falls back to native `:mksession!`.)
+- **Inspired by [`cantona/herdr-revive`](https://github.com/cantona/herdr-revive) and `tmux-resurrect` / `tmux-continuum`** — `herdr-revive` inspired the Herdr pane-relaunch idea; this wrapper focuses strictly on Neovim session files so it stays tiny, daemon-free, and unaffected by panes whose processes redirect stdio (such as `agy`).
+
+---
+
+## Quick Setup (Zero Config)
+
+Two steps — **one command in Herdr, one line in Neovim**. No `setup()` call or `opts = {}` required.
+
+### 1. Install in Herdr
+
+```sh
+herdr plugin install Tablerase/herdr-nvim-session
+```
+
+*(For local development from a clone: `herdr plugin link /path/to/herdr-nvim-session`)*
+
+### 2. Enable in Neovim
+
+It auto-initializes at `VimEnter` with sensible defaults. Pick whichever matches your config:
+
+- **LazyVim / `lazy.nvim`** (create e.g. `~/.config/nvim/lua/plugins/herdr-nvim-session.lua`):
+  ```lua
+  return { "Tablerase/herdr-nvim-session", lazy = false }
+  ```
+- **Neovim 0.12+ built-in `vim.pack`**:
+  ```lua
+  vim.pack.add({ "https://github.com/Tablerase/herdr-nvim-session" })
+  ```
+- **`vim-plug`**:
+  ```vim
+  Plug 'Tablerase/herdr-nvim-session'
+  ```
+- **Plain `init.lua` (no plugin manager)**:
+  ```lua
+  vim.opt.rtp:prepend("/path/to/herdr-nvim-session")
+  ```
+
+That's it. Next time your PC shuts down or Herdr restarts, simply run `herdr` — every pane where Neovim was open will reopen Neovim at your last buffers, splits, and cursor positions.
+
+---
+
+## What It Handles Automatically
+
+- **Per-pane isolation:** Multiple `nvim` panes open in the same folder keep independent sessions (`<socket_hash>/<pane_id>.{json,vim}`).
+- **Crash & reboot safe:** Debounced saves + atomic writes (`tmp` + `rename`) survive `SIGHUP` (Herdr stop / PTY close), `SIGTERM` (PC shutdown), and `SIGKILL`.
+- **Clean quit stays closed:** Quitting normally (`:q`, `:qa`, `:wq`, `ZZ` → `vim.v.exiting == 0`) deletes that pane's marker so closed editors don't reopen on reboot.
+- **Manual launch auto-restore too:** Starting `nvim` or `nvim .` manually restores the saved session for that directory (cleaning up Neo-tree directory hijacks and ghost buffers).
+- **Safe around agents & shells:** Ignores piped stdin and transient Git edits (`COMMIT_EDITMSG`, `MERGE_MSG`, `git-rebase-todo`), skips AI agent panes and busy panes, prunes closed panes, and prefixes shell commands with a leading space to stay out of shell history (`bash`, `zsh`, `fish`).
+
+## Requirements
+
+- **Herdr** `>= 0.9.1`
+- **Neovim** `>= 0.10`
+- **Python** `>= 3.10` (stdlib only, zero third-party packages)
+- **OS:** Linux (`/proc`) and macOS (`ps` fallback; macOS behavior is CI-tested on `macos-latest`)
+
+## Optional Configuration
+
+You only need `opts = { ... }` or `require("herdr-nvim-session").setup({ ... })` if you want to override defaults:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `auto_restore` | `true` | Auto-restore cwd session when starting plain `nvim`. |
+| `auto_restore_on_dir` | `true` | Auto-restore cwd session when starting `nvim .` or `nvim <dir>`. |
+| `debounce_ms` | `500` | Debounce delay (ms) for saves on buffer, window, tab, write, and focus events. |
+| `cursor_hold_debounce_ms` | `2000` | Debounce delay (ms) for periodic saves on `CursorHold`. |
+| `cleanup_neotree` | `true` | Close scheduled Neo-tree hijacks on restore and wipe ghost `neo-tree` buffers. |
+| `use_persistence_nvim` | `true` | Delegate cwd session saving/loading to `folke/persistence.nvim` when available. |
+| `ignored_filetypes` | `{ "gitcommit", "gitrebase", "jj" }` | Filetypes excluded from session persistence. |
+| `ignored_basenames` | `{ "COMMIT_EDITMSG", "MERGE_MSG", "git-rebase-todo" }` | Transient filenames excluded from session persistence. |
+| `state_dir` | `nil` | Override state directory (defaults to `$HERDR_NVIM_STATE_DIR` or `stdpath("state") .. "/herdr-nvim"`). |
+
+To opt out of automatic setup on `VimEnter`, set `vim.g.herdr_nvim_session_disable_auto_setup = true` before startup.
+
+## User Commands
+
+- `:HerdrSessionStatus` — Show active state, Herdr pane ID, backend (`persistence.nvim` or `standalone`), and session file paths.
+- `:HerdrSessionSave` — Force an immediate save of the current session and pane metadata.
+- `:HerdrSessionStop` — Stop session persistence for the current Neovim instance and delete its Herdr pane marker.
+
+## How It Works
+
+1. **Inside a Herdr pane (`HERDR_ENV=1`):** Neovim watches `HERDR_PANE_ID` and `HERDR_SOCKET_PATH`, saving `<state_dir>/<sha256(socket_path)>/<pane_id>.{json,vim}` alongside the directory session (`folke/persistence.nvim` or `<state_dir>/cwd/<sha256(cwd)>.vim`).
+2. **On exit:** Clean quits (`vim.v.exiting == 0 and vim.v.dying == 0`) remove the pane marker; signals (`SIGHUP`, `SIGTERM`) flush a final save and keep the marker intact.
+3. **On Herdr startup:** Herdr's `[[startup]]` hook runs `scripts/restore.py` once, checks `session.snapshot` and `pane.process_info` over Herdr's Unix socket, waits for each saved non-agent pane's shell prompt to become idle, and runs ` HERDR_NVIM_RESTORE=1 nvim`.
+
+## Running Tests
+
+### Unit tests (no Herdr server required)
+
+Runs Python unit tests (mock Unix socket + Linux/macOS process helpers) and standalone Neovim PTY tests (zero-config auto-setup, `SIGHUP`, `SIGTERM`, `SIGKILL`, clean quit, same-cwd multi-pane isolation, manual `nvim .` / `nvim`, `COMMIT_EDITMSG`, and user commands):
+
+```sh
+python3 -m unittest discover -s tests -p 'test_*_unit.py' -v
+```
+
+### Live Herdr end-to-end test
+
+Requires `herdr` and `nvim` on `PATH` and `tablerase.herdr-nvim-session` linked/installed in Herdr. Runs in an isolated temporary session (`herdr --session herdr-nvim-session-e2e`) without touching your `default` session:
+
+```sh
+python3 tests/test_herdr_e2e.py
+```
+
+## License
+
+[MIT](LICENSE)
