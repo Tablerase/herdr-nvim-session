@@ -86,6 +86,44 @@ You only need `opts = { ... }` or `require("herdr-nvim-session").setup({ ... })`
 
 To opt out of automatic setup on `VimEnter`, set `vim.g.herdr_nvim_session_disable_auto_setup = true` before startup.
 
+## Uninstall
+
+### Quick manual uninstall
+
+1. Remove the Herdr plugin:
+   ```sh
+   herdr plugin uninstall tablerase.herdr-nvim-session
+   ```
+   *(If you linked a local clone, run `herdr plugin unlink tablerase.herdr-nvim-session` instead.)*
+2. Remove the `herdr-nvim-session` line from your Neovim config (and run `:Lazy clean` if using `lazy.nvim`).
+3. *(Optional)* Delete saved per-pane session files:
+   ```sh
+   rm -rf ~/.local/state/nvim/herdr-nvim
+   ```
+
+### Guided / option-based uninstall script
+
+`scripts/uninstall.py` previews what will be removed, unregisters either GitHub or local Herdr plugins automatically, never modifies your Neovim dotfiles directly, and lets you choose whether to keep or purge saved session state:
+
+```sh
+# Preview what would be removed without changing anything
+python3 scripts/uninstall.py --dry-run
+
+# Interactive mode (prompts before removing plugin / state)
+python3 scripts/uninstall.py
+
+# Non-interactive: unregister Herdr plugin, keep saved state
+python3 scripts/uninstall.py --yes --keep-state
+
+# Non-interactive: unregister Herdr plugin AND delete saved state + plugin config dir
+python3 scripts/uninstall.py --yes --all
+
+# Only clear saved state while keeping the Herdr plugin registered
+python3 scripts/uninstall.py --yes --keep-herdr-plugin --purge-state
+```
+
+> **Note:** Uninstalling never touches `folke/persistence.nvim`'s own session files under `~/.local/state/nvim/sessions/`.
+
 ## User Commands
 
 - `:HerdrSessionStatus` — Show active state, Herdr pane ID, backend (`persistence.nvim` or `standalone`), and session file paths.
