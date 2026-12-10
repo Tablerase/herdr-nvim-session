@@ -104,7 +104,7 @@ class TestUninstallExecution(unittest.TestCase):
         return meta, pane_vim, cwd_vim
 
     def _setup_fixture(self, tmp: Path) -> dict[str, Path]:
-        state_dir = tmp / "local_state" / "nvim" / "herdr-nvim"
+        state_dir = tmp / "local_state" / "nvim" / "herdr-nvim-session"
         meta, pane_vim, cwd_vim = self._write_valid_plugin_artifacts(state_dir)
 
         persistence_dir = tmp / "local_state" / "nvim" / "sessions"

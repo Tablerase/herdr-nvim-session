@@ -37,7 +37,7 @@ class TestStateDirAndCommands(unittest.TestCase):
         ):
             self.assertEqual(
                 restore.state_dir_for_socket(sock),
-                Path("/tmp/xdg-state/nvim/herdr-nvim") / expected_hash,
+                Path("/tmp/xdg-state/nvim/herdr-nvim-session") / expected_hash,
             )
         with mock.patch.dict(
             os.environ,
@@ -46,7 +46,7 @@ class TestStateDirAndCommands(unittest.TestCase):
         ):
             self.assertEqual(
                 restore.state_dir_for_socket(sock),
-                Path("/tmp/xdg-state/nvim/herdr-nvim") / expected_hash,
+                Path("/tmp/xdg-state/nvim/herdr-nvim-session") / expected_hash,
             )
 
         with mock.patch.dict(
@@ -56,7 +56,7 @@ class TestStateDirAndCommands(unittest.TestCase):
         ):
             self.assertEqual(
                 restore.state_dir_for_socket(sock),
-                Path.home() / ".local/state/nvim/herdr-nvim" / expected_hash,
+                Path.home() / ".local/state/nvim/herdr-nvim-session" / expected_hash,
             )
 
     def test_build_restore_command_and_quoting(self):

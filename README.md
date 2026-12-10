@@ -94,7 +94,7 @@ You only need `opts = { ... }` or `require("herdr-nvim-session").setup({ ... })`
 | `ignored_path_prefixes` | `{ "/dev/shm/" }` | Path prefixes excluded from session persistence. |
 | `respect_privacy_flags` | `true` | Skip saving when Neovim is launched with `noswapfile` and empty `shada`. |
 | `strip_sensitive_sessionoptions` | `true` | Strip `terminal` and `globals` from `sessionoptions` during save. |
-| `state_dir` | `nil` | Override state directory (must be absolute; defaults to `$HERDR_NVIM_STATE_DIR` or `stdpath("state") .. "/herdr-nvim"`). |
+| `state_dir` | `nil` | Override state directory (must be absolute; defaults to `$HERDR_NVIM_STATE_DIR` or `stdpath("state") .. "/herdr-nvim-session"`). |
 
 To opt out of automatic setup on `VimEnter`, set `vim.g.herdr_nvim_session_disable_auto_setup = true` before startup.
 
@@ -113,7 +113,7 @@ To opt out of automatic setup on `VimEnter`, set `vim.g.herdr_nvim_session_disab
 3. *(Optional)* Delete saved per-pane session files:
 
    ```sh
-   rm -rf ~/.local/state/nvim/herdr-nvim
+   rm -rf ~/.local/state/nvim/herdr-nvim-session
    ```
 
 ### Guided / option-based uninstall script

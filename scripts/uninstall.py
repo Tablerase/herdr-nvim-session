@@ -32,7 +32,7 @@ def default_state_dir() -> Path:
     if override:
         return Path(override)
     xdg_state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(xdg_state) / "nvim" / "herdr-nvim"
+    return Path(xdg_state) / "nvim" / "herdr-nvim-session"
 
 
 def default_nvim_config_dir() -> Path:
@@ -530,7 +530,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Do not unregister the plugin from Herdr (useful with --purge-state).",
     )
-    parser.add_argument("--state-dir", type=Path, default=None, help="Override Neovim herdr-nvim state directory.")
+    parser.add_argument("--state-dir", type=Path, default=None, help="Override Neovim herdr-nvim-session state directory.")
     parser.add_argument("--nvim-config-dir", type=Path, default=None, help="Override Neovim config directory.")
     parser.add_argument("--herdr-config-dir", type=Path, default=None, help="Override Herdr config directory.")
     return parser.parse_args(argv)

@@ -53,7 +53,7 @@ local function base_state_dir()
   if is_valid_abs_dir_path(env_dir) then
     return env_dir
   end
-  return vim.fn.stdpath("state") .. "/herdr-nvim"
+  return vim.fn.stdpath("state") .. "/herdr-nvim-session"
 end
 
 local function is_safe_dir(dir)

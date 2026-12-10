@@ -127,7 +127,7 @@ def state_dir_for_socket(socket_path: str) -> Path:
         base = Path(override)
     else:
         xdg_state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-        base = Path(xdg_state) / "nvim" / "herdr-nvim"
+        base = Path(xdg_state) / "nvim" / "herdr-nvim-session"
     socket_hash = hashlib.sha256(socket_path.encode()).hexdigest()
     return base / socket_hash
 

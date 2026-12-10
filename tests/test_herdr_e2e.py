@@ -149,7 +149,7 @@ def cleanup(sock_path: Path | None, proj_dir: Path) -> None:
     time.sleep(0.3)
     subprocess.run(["herdr", "session", "delete", SESSION_NAME], capture_output=True)
     xdg_state = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
-    base_state = Path(os.environ.get("HERDR_NVIM_STATE_DIR") or (xdg_state / "nvim" / "herdr-nvim"))
+    base_state = Path(os.environ.get("HERDR_NVIM_STATE_DIR") or (xdg_state / "nvim" / "herdr-nvim-session"))
     if sock_path is not None:
         h = hashlib.sha256(str(sock_path).encode()).hexdigest()
         shutil.rmtree(base_state / h, ignore_errors=True)
@@ -225,7 +225,7 @@ def main() -> int:
             time.sleep(0.5)
 
             xdg_state = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
-            base_state = Path(os.environ.get("HERDR_NVIM_STATE_DIR") or (xdg_state / "nvim" / "herdr-nvim"))
+            base_state = Path(os.environ.get("HERDR_NVIM_STATE_DIR") or (xdg_state / "nvim" / "herdr-nvim-session"))
             state_dir = base_state / hashlib.sha256(str(sock_path).encode()).hexdigest()
             saved_jsons = sorted(p.name for p in state_dir.glob("*.json")) if state_dir.exists() else []
             assert len(saved_jsons) == 3, f"Expected pane1, pane2, and closed pane5 state JSONs, got {saved_jsons}"
