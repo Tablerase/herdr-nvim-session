@@ -68,10 +68,10 @@ That's it. Next time your PC shuts down or Herdr restarts, simply run `herdr` â€
 
 ## What It Handles Automatically
 
-- **Per-pane isolation:** Multiple `nvim` panes open in the same folder keep independent sessions (`<socket_hash>/<pane_id>.{json,vim}`).
+- **Per-pane isolation & swapfile collision avoidance:** Multiple `nvim` panes open in the same root folder keep independent sessions (`<socket_hash>/<pane_id>.{json,vim}`), preserve each pane's own Neo-tree directory location across restarts, and skip shared directory auto-restore when another live `nvim` is already running in that folder (preventing `E325` swapfile collisions without ever deleting user swapfiles).
 - **Crash & reboot safe:** Debounced saves + atomic writes (`tmp` + `rename`) survive `SIGHUP` (Herdr stop / PTY close), `SIGTERM` (PC shutdown), and `SIGKILL`.
 - **Clean quit stays closed:** Quitting normally (`:q`, `:qa`, `:wq`, `ZZ` â†’ `vim.v.exiting == 0`) deletes that pane's marker so closed editors don't reopen on reboot.
-- **Manual launch auto-restore too:** Starting `nvim` or `nvim .` manually restores the saved session for that directory (cleaning up Neo-tree directory hijacks and ghost buffers).
+- **Manual launch auto-restore too:** Starting `nvim` or `nvim .` manually restores the saved session for that directory when no other live `nvim` is already open there (cleaning up Neo-tree directory hijacks and ghost buffers).
 - **Safe around agents & shells:** Ignores piped stdin and transient Git edits (`COMMIT_EDITMSG`, `MERGE_MSG`, `git-rebase-todo`), skips AI agent panes and busy panes, prunes closed panes, and prefixes shell commands with a leading space to stay out of shell history (`bash`, `zsh`, `fish`).
 
 ## Requirements
@@ -89,6 +89,8 @@ You only need `opts = { ... }` or `require("herdr-nvim-session").setup({ ... })`
 | --- | --- | --- |
 | `auto_restore` | `true` | Auto-restore cwd session when starting plain `nvim`. |
 | `auto_restore_on_dir` | `true` | Auto-restore cwd session when starting `nvim .` or `nvim <dir>`. |
+| `skip_cwd_restore_if_active` | `true` | Skip shared cwd auto-restore on manual `nvim` / `nvim .` when another live `nvim` is already running in the same directory (prevents swapfile collisions). |
+| `restore_neotree` | `true` | Reopen Neo-tree at each pane's last directory location on Herdr restore. |
 | `debounce_ms` | `500` | Debounce delay (ms) for saves on buffer, window, tab, write, and focus events. |
 | `cursor_hold_debounce_ms` | `2000` | Debounce delay (ms) for periodic saves on `CursorHold`. |
 | `cleanup_neotree` | `true` | Close scheduled Neo-tree hijacks on restore and wipe ghost `neo-tree` buffers. |

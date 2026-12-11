@@ -233,6 +233,12 @@ def main() -> int:
         dir_only = proj_dir / "browse_only"
         dir_only.mkdir()
         (dir_only / "readme.txt").write_text("browse_only\n", encoding="utf-8")
+        dir_a = proj_dir / "dir_a"
+        dir_a.mkdir()
+        (dir_a / "a_only.lua").write_text("\n".join(f"-- AAAA {i:02d}" for i in range(1, 31)) + "\n", encoding="utf-8")
+        dir_b = proj_dir / "dir_b"
+        dir_b.mkdir()
+        (dir_b / "b_only.lua").write_text("\n".join(f"-- BBBB {i:02d}" for i in range(1, 31)) + "\n", encoding="utf-8")
 
         sock_path: Path | None = None
         proc: subprocess.Popen | None = None
@@ -361,10 +367,11 @@ def main() -> int:
             for p in expected_active:
                 wait_nvim_running(sock_path, p, timeout=15.0)
 
-            p1_text = wait_pane_text(sock_path, pane1, "BETA 40", timeout=12.0)
-            assert "ALPH 25" in p1_text or "alpha.lua" in p1_text, f"pane1 missing alpha.lua:\n{p1_text}"
+            p1_text = wait_pane_text(sock_path, pane1, "40:1", timeout=12.0)
+            assert "beta.lua" in p1_text, f"pane1 missing beta.lua:\n{p1_text}"
+            assert "alpha.lua" in p1_text or "ALPH" in p1_text, f"pane1 missing alpha.lua:\n{p1_text}"
             assert "neo-tree filesystem" not in p1_text, f"pane1 has ghost neo-tree buffer:\n{p1_text}"
-            print("    PASS: pane1 restored both alpha.lua and beta.lua (line 40) with no ghost neo-tree buffer!")
+            print("    PASS: pane1 restored alpha.lua, beta.lua (line 40), and live Neo-tree with no ghost buffer!")
 
             p2_text = wait_pane_text(sock_path, pane2, "GAMM 33", timeout=12.0)
             assert "ALPH " not in p2_text, f"pane2 was clobbered by pane1:\n{p2_text}"
@@ -395,7 +402,7 @@ def main() -> int:
             wait_startup_plugin_log(sock_path, expected_restored=expected_active, expected_pruned=set())
             for p in expected_active:
                 wait_nvim_running(sock_path, p, timeout=15.0)
-            wait_pane_text(sock_path, pane1, "BETA 40", timeout=12.0)
+            wait_pane_text(sock_path, pane1, "beta.lua", timeout=12.0)
             wait_pane_text(sock_path, pane2, "GAMM 33", timeout=12.0)
             wait_pane_text(sock_path, bg_cd_pane, "SUBM 35", timeout=12.0)
             wait_pane_text(sock_path, bg_dir_pane, "readme.txt", timeout=12.0)
@@ -407,21 +414,92 @@ def main() -> int:
             assert sorted(p.name for p in state_dir.glob("*.json")) == [], "Cleanly quitting restored panes should remove state files!"
             print("    PASS: Cleanly quitting all restored panes removed their state files!")
 
-            print("[7] Testing manual `nvim .` and plain `nvim` auto-restore in pane4...")
+            print("[7] Testing same-root multi-instance swapfile avoidance + independent Neo-tree locations...")
+            # Start pane1 at proj_dir, open dir_a/a_only.lua + Neo-tree at dir_a
+            rpc(sock_path, "pane.send_input", {"pane_id": pane1, "text": "nvim .", "keys": ["Enter"]})
+            wait_nvim_running(sock_path, pane1, timeout=10.0)
+            time.sleep(1.5)
+            nvim_ex(sock_path, pane1, "Neotree close", "edit dir_a/a_only.lua", "12", f"Neotree show dir={dir_a}")
+            wait_pane_text(sock_path, pane1, "AAAA 12", timeout=10.0)
+            time.sleep(1.0)
+
+            # While pane1 is STILL LIVE at proj_dir, launch `nvim .` in pane2 at the EXACT SAME proj_dir!
+            # Must skip shared cwd auto-restore -> NO E325 swapfile prompt, NO a_only.lua loaded!
+            rpc(sock_path, "pane.send_input", {"pane_id": pane2, "text": "nvim .", "keys": ["Enter"]})
+            wait_nvim_running(sock_path, pane2, timeout=10.0)
+            time.sleep(2.0)
+            p2_fresh = pane_visible(sock_path, pane2)
+            for bad_tok in ("E325", "W325", "Swap file", "ATTENTION", "AAAA "):
+                assert bad_tok not in p2_fresh, (
+                    f"Second live instance at same root triggered collision ({bad_tok!r}):\n{p2_fresh}"
+                )
+            print("    PASS: Second live `nvim .` at same root skipped shared restore with ZERO swapfile collision!")
+
+            # Now open dir_b/b_only.lua + Neo-tree at dir_b in pane2
+            nvim_ex(sock_path, pane2, "Neotree close", "edit dir_b/b_only.lua", "17", f"Neotree show dir={dir_b}")
+            wait_pane_text(sock_path, pane2, "BBBB 17", timeout=10.0)
+            time.sleep(1.0)
+            p1_pre = json.loads((state_dir / f"{pane_stem(pane1)}.json").read_text(encoding="utf-8"))
+            p2_pre = json.loads((state_dir / f"{pane_stem(pane2)}.json").read_text(encoding="utf-8"))
+            assert p1_pre.get("session_file") and p1_pre.get("neotree_open") is True and p1_pre.get("neotree_dir") == str(dir_a.resolve()), (
+                f"pane1 debounced meta not updated before shutdown: {p1_pre}"
+            )
+            assert p2_pre.get("session_file") and p2_pre.get("neotree_open") is True and p2_pre.get("neotree_dir") == str(dir_b.resolve()), (
+                f"pane2 debounced meta not updated before shutdown: {p2_pre}"
+            )
+
+            # SIGTERM host shutdown & restart -> both panes must restore independently with their own Neo-tree dirs!
+            stop_server(proc, mode="sigterm")
+            proc = start_server()
+            wait_startup_plugin_log(sock_path, expected_restored={pane1, pane2}, expected_pruned=set())
+            wait_nvim_running(sock_path, pane1, timeout=15.0)
+            wait_nvim_running(sock_path, pane2, timeout=15.0)
+            p1_multi = wait_pane_text(sock_path, pane1, "AAAA 12", timeout=12.0)
+            p2_multi = wait_pane_text(sock_path, pane2, "BBBB 17", timeout=12.0)
+            for label, txt in [("pane1", p1_multi), ("pane2", p2_multi)]:
+                for bad_tok in ("E325", "W325", "Swap file", "ATTENTION"):
+                    assert bad_tok not in txt, f"{label} had swapfile warning on multi-instance restore:\n{txt}"
+            assert "BBBB " not in p1_multi and "AAAA " not in p2_multi, "Same-root panes leaked buffers into each other!"
+
+            # Probe live Neo-tree window state.path in both panes to verify exact Neo-tree directories!
+            nt_probe1 = proj_dir / ".nt_probe1.txt"
+            nt_probe2 = proj_dir / ".nt_probe2.txt"
+            probe_lua_tpl = (
+                "lua local st=require('herdr-nvim-session').status(); "
+                "vim.fn.writefile({tostring(st.neotree_open) .. '|' .. tostring(st.neotree_dir)}, %s)"
+            )
+            time.sleep(1.0)
+            nvim_ex(sock_path, pane1, probe_lua_tpl % json.dumps(str(nt_probe1)))
+            nvim_ex(sock_path, pane2, probe_lua_tpl % json.dumps(str(nt_probe2)))
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and not (nt_probe1.exists() and nt_probe2.exists()):
+                time.sleep(0.1)
+            assert nt_probe1.exists() and nt_probe2.exists(), "Failed to probe restored Neo-tree state"
+            nt1_val = nt_probe1.read_text(encoding="utf-8").strip()
+            nt2_val = nt_probe2.read_text(encoding="utf-8").strip()
+            assert nt1_val == f"true|{dir_a.resolve()}", f"pane1 Neo-tree dir mismatch: {nt1_val!r}"
+            assert nt2_val == f"true|{dir_b.resolve()}", f"pane2 Neo-tree dir mismatch: {nt2_val!r}"
+            print(f"    PASS: Both same-root panes restored independent Neo-tree dirs ({dir_a.name} vs {dir_b.name}) with ZERO swapfile errors!")
+
+            for p in (pane1, pane2):
+                nvim_ex(sock_path, p, "qa")
+                wait_shell_idle(sock_path, p)
+
+            print("[8] Testing manual `nvim .` and plain `nvim` auto-restore in pane4 (when no other live nvim)...")
             wait_shell_idle(sock_path, pane4)
             for cmd_label, launch_cmd in [("nvim .", "nvim ."), ("nvim", "nvim")]:
                 rpc(sock_path, "pane.send_input", {"pane_id": pane4, "text": launch_cmd, "keys": ["Enter"]})
                 wait_nvim_running(sock_path, pane4, timeout=10.0)
                 time.sleep(2.5)
                 p4_text = pane_visible(sock_path, pane4)
-                assert any(tok in p4_text for tok in ("BETA ", "GAMM ", "ALPH ", "beta.lua")), (
+                assert any(tok in p4_text for tok in ("BETA ", "GAMM ", "ALPH ", "AAAA ", "BBBB ", "beta.lua")), (
                     f"Manual `{cmd_label}` did not auto-restore:\n{p4_text}"
                 )
                 print(f"    PASS: Manual `{cmd_label}` auto-restored saved session!")
                 nvim_ex(sock_path, pane4, "qa")
                 wait_shell_idle(sock_path, pane4)
 
-            print("[8] Testing transient COMMIT_EDITMSG is ignored...")
+            print("[9] Testing transient COMMIT_EDITMSG is ignored...")
             (proj_dir / "COMMIT_EDITMSG").write_text("# test commit\n", encoding="utf-8")
             rpc(sock_path, "pane.send_input", {"pane_id": pane4, "text": "nvim COMMIT_EDITMSG", "keys": ["Enter"]})
             wait_nvim_running(sock_path, pane4, timeout=10.0)

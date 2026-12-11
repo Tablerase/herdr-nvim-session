@@ -79,7 +79,7 @@ class TestFindNvimReferences(unittest.TestCase):
 
 
 class TestUninstallExecution(unittest.TestCase):
-    def _write_valid_plugin_artifacts(self, state_dir: Path) -> tuple[Path, Path, Path]:
+    def _write_valid_plugin_artifacts(self, state_dir: Path) -> tuple[Path, Path, Path, Path]:
         sock_path = "/tmp/test/herdr.sock"
         sock_hash = hashlib.sha256(sock_path.encode("utf-8")).hexdigest()
         pane_id = "w1:p1"
@@ -101,11 +101,16 @@ class TestUninstallExecution(unittest.TestCase):
         cwd_vim = cwd_dir / f"{cwd_hash}.vim"
         cwd_vim.write_text("let SessionLoad = 1\n", encoding="utf-8")
 
-        return meta, pane_vim, cwd_vim
+        active_dir = state_dir / "active"
+        active_dir.mkdir(parents=True)
+        active_pid = active_dir / "12345.json"
+        active_pid.write_text(json.dumps({"pid": 12345, "cwd": "/tmp/proj", "updated_at": 1}), encoding="utf-8")
+
+        return meta, pane_vim, cwd_vim, active_pid
 
     def _setup_fixture(self, tmp: Path) -> dict[str, Path]:
         state_dir = tmp / "local_state" / "nvim" / "herdr-nvim-session"
-        meta, pane_vim, cwd_vim = self._write_valid_plugin_artifacts(state_dir)
+        meta, pane_vim, cwd_vim, active_pid = self._write_valid_plugin_artifacts(state_dir)
 
         persistence_dir = tmp / "local_state" / "nvim" / "sessions"
         persistence_dir.mkdir(parents=True)
@@ -126,6 +131,7 @@ class TestUninstallExecution(unittest.TestCase):
             "meta": meta,
             "pane_vim": pane_vim,
             "cwd_vim": cwd_vim,
+            "active_pid": active_pid,
             "persistence_dir": persistence_dir,
             "persistence_session": persistence_session,
             "nvim_dir": nvim_dir,
@@ -166,7 +172,7 @@ class TestUninstallExecution(unittest.TestCase):
             self.assertTrue(fx["plugin_cfg_dir"].exists())
             self.assertTrue(fx["spec_file"].exists())
             self.assertIn("unlink tablerase.herdr-nvim-session", stdout.getvalue())
-            self.assertIn("Delete 3 plugin session file(s)", stdout.getvalue())
+            self.assertIn("Delete 4 plugin session file(s)", stdout.getvalue())
 
     def test_non_tty_without_yes_or_dry_run_exits_2(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,7 +269,10 @@ class TestUninstallExecution(unittest.TestCase):
             # Simulate user mistakenly pointing --state-dir at a folder containing personal documents!
             docs_dir = tmp_path / "Documents"
             docs_dir.mkdir()
-            meta, pane_vim, cwd_vim = self._write_valid_plugin_artifacts(docs_dir)
+            meta, pane_vim, cwd_vim, active_pid = self._write_valid_plugin_artifacts(docs_dir)
+
+            foreign_active = docs_dir / "active" / "99999.json"
+            foreign_active.write_text('{"unrelated": true}\n', encoding="utf-8")
 
             notes = docs_dir / "notes.txt"
             notes.write_text("important personal notes", encoding="utf-8")
@@ -313,8 +322,10 @@ class TestUninstallExecution(unittest.TestCase):
             self.assertFalse(meta.exists())
             self.assertFalse(pane_vim.exists())
             self.assertFalse(cwd_vim.exists())
+            self.assertFalse(active_pid.exists())
             # ALL user files, directories, and symlinks survived untouched:
             self.assertTrue(docs_dir.exists())
+            self.assertEqual(foreign_active.read_text(encoding="utf-8"), '{"unrelated": true}\n')
             self.assertEqual(notes.read_text(encoding="utf-8"), "important personal notes")
             self.assertEqual(doc_md.read_text(encoding="utf-8"), "# important project\n")
             self.assertEqual(foreign_vim.read_text(encoding="utf-8"), '" user vimscript, not a session\n')

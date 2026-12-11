@@ -242,6 +242,7 @@ class TestRestoreSessionMock(unittest.TestCase):
         meta = state_dir / f"{key}.json"
         vim = state_dir / f"{key}.vim"
         vim.write_text("let SessionLoad = 1\n", encoding="utf-8")
+        os.chmod(vim, 0o600)
         meta.write_text(
             json.dumps(
                 {
@@ -254,6 +255,7 @@ class TestRestoreSessionMock(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        os.chmod(meta, 0o600)
         return meta, vim
 
     def test_empty_state_dir(self):

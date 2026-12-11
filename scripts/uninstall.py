@@ -23,7 +23,9 @@ MAX_VIM_BYTES = 2_097_152
 HERDR_TIMEOUT_S = 15.0
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+PID_RE = re.compile(r"^[1-9][0-9]*$")
 TMP_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:json|vim)\.tmp\.[0-9a-zA-Z_]+$")
+ACTIVE_TMP_NAME_RE = re.compile(r"^[1-9][0-9]*\.json\.tmp\.[0-9a-zA-Z_]+$")
 
 
 def default_state_dir() -> Path:
@@ -181,6 +183,41 @@ def is_plugin_tmp_file(path: Path) -> bool:
     return True
 
 
+def is_plugin_active_file(path: Path) -> bool:
+    """Verify path is a non-symlink regular live-PID marker written by herdr-nvim-session."""
+    if not PID_RE.match(path.stem) or path.suffix != ".json":
+        return False
+    raw = _read_owned_regular_bytes(path, MAX_JSON_BYTES)
+    if raw is None:
+        return False
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    pid = data.get("pid")
+    cwd = data.get("cwd")
+    if type(pid) is not int or str(pid) != path.stem:
+        return False
+    return isinstance(cwd, str) and os.path.isabs(cwd)
+
+
+def is_plugin_active_tmp_file(path: Path) -> bool:
+    """Verify path is a non-symlink regular temp file under active/."""
+    if not ACTIVE_TMP_NAME_RE.match(path.name):
+        return False
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    return True
+
+
 def collect_state_cleanup_items(state_dir: Path) -> tuple[list[Path], list[Path], list[Path]]:
     """Collect ONLY verified plugin artifacts inside state_dir.
 
@@ -207,7 +244,8 @@ def collect_state_cleanup_items(state_dir: Path) -> tuple[list[Path], list[Path]
 
         is_socket_dir = stat.S_ISDIR(st.st_mode) and bool(HEX64_RE.match(child.name))
         is_cwd_dir = stat.S_ISDIR(st.st_mode) and child.name == "cwd"
-        if not (is_socket_dir or is_cwd_dir):
+        is_active_dir = stat.S_ISDIR(st.st_mode) and child.name == "active"
+        if not (is_socket_dir or is_cwd_dir or is_active_dir):
             skipped_foreign.append(child)
             continue
 
@@ -234,6 +272,8 @@ def collect_state_cleanup_items(state_dir: Path) -> tuple[list[Path], list[Path]
             ):
                 files_to_delete.append(entry)
             elif is_cwd_dir and (is_plugin_vim_session_file(entry) or is_plugin_tmp_file(entry)):
+                files_to_delete.append(entry)
+            elif is_active_dir and (is_plugin_active_file(entry) or is_plugin_active_tmp_file(entry)):
                 files_to_delete.append(entry)
             else:
                 skipped_foreign.append(entry)

@@ -5,6 +5,8 @@ local uv = vim.uv or vim.loop
 local DEFAULTS = {
   auto_restore = true,
   auto_restore_on_dir = true,
+  skip_cwd_restore_if_active = true,
+  restore_neotree = true,
   debounce_ms = 500,
   cursor_hold_debounce_ms = 2000,
   cleanup_neotree = true,
@@ -17,6 +19,8 @@ local DEFAULTS = {
   state_dir = nil,
 }
 
+local MAX_JSON_BYTES = 65536
+
 local config = vim.deepcopy(DEFAULTS)
 local configured = false
 local active = false
@@ -25,6 +29,7 @@ local restoring = false
 local startup_handled = false
 local opened_with_dir_arg = false
 local save_timer = nil
+local save_due_at = nil
 
 local function to_set(list)
   local set = {}
@@ -254,6 +259,199 @@ local function real_file_buffers()
   return bufs
 end
 
+local function cleanup_stray_dir_buffers()
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(b) and vim.bo[b].buflisted and vim.bo[b].buftype == "" and not vim.bo[b].modified then
+      local name = vim.api.nvim_buf_get_name(b)
+      if name ~= "" and vim.fn.isdirectory(name) == 1 and #vim.fn.win_findbuf(b) == 0 then
+        pcall(vim.api.nvim_buf_delete, b, { force = true })
+      end
+    end
+  end
+end
+
+local function canonical_dir(dir)
+  if not is_valid_abs_dir_path(dir) then
+    return nil
+  end
+  local real = uv.fs_realpath(dir)
+  if type(real) == "string" and is_valid_abs_dir_path(real) then
+    return real
+  end
+  local trimmed = dir:gsub("/+$", "")
+  return trimmed ~= "" and trimmed or "/"
+end
+
+local function read_safe_json(path)
+  if not is_safe_session_file(path) then
+    return nil
+  end
+  local flags = bit and bit.bor(uv.constants.O_RDONLY, uv.constants.O_NOFOLLOW or 0) or "r"
+  local fd = uv.fs_open(path, flags, 0)
+  if not fd then
+    return nil
+  end
+  local fst = uv.fs_fstat(fd)
+  if
+    not fst
+    or fst.type ~= "file"
+    or (uv.getuid and fst.uid ~= uv.getuid())
+    or (bit and bit.band(fst.mode, tonumber("022", 8)) ~= 0)
+    or fst.size <= 0
+    or fst.size > MAX_JSON_BYTES
+  then
+    pcall(uv.fs_close, fd)
+    return nil
+  end
+  local content = uv.fs_read(fd, fst.size, 0)
+  pcall(uv.fs_close, fd)
+  if type(content) ~= "string" then
+    return nil
+  end
+  local ok, data = pcall(vim.json.decode, content)
+  if not ok or type(data) ~= "table" then
+    return nil
+  end
+  return data
+end
+
+local function is_pid_alive(pid)
+  if type(pid) ~= "number" or pid <= 0 or math.floor(pid) ~= pid then
+    return false, false
+  end
+  local ok, res, err, err_name = pcall(uv.kill, pid, 0)
+  if not ok then
+    return false, false
+  end
+  if res == 0 then
+    return true, false
+  end
+  local is_dead = (err_name == "ESRCH") or (err == "ESRCH")
+  return false, is_dead
+end
+
+local function active_marker_path()
+  return base_state_dir() .. "/active/" .. tostring(vim.fn.getpid()) .. ".json"
+end
+
+local function remove_active_marker()
+  local path = active_marker_path()
+  local st = uv.fs_lstat(path)
+  if st and st.type == "file" then
+    pcall(uv.fs_unlink, path)
+  end
+end
+
+local function get_neotree_state()
+  if not package.loaded["neo-tree"] then
+    return false, nil
+  end
+  local ok_mgr, manager = pcall(require, "neo-tree.sources.manager")
+  if not ok_mgr or type(manager) ~= "table" or type(manager.get_state_for_window) ~= "function" then
+    return false, nil
+  end
+  local tabs = { vim.api.nvim_get_current_tabpage() }
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    if tab ~= tabs[1] then
+      tabs[#tabs + 1] = tab
+    end
+  end
+  for _, tab in ipairs(tabs) do
+    if vim.api.nvim_tabpage_is_valid(tab) then
+      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        if vim.api.nvim_win_is_valid(win) then
+          local buf = vim.api.nvim_win_get_buf(win)
+          if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "neo-tree" then
+            local ok_st, st = pcall(manager.get_state_for_window, win)
+            if
+              ok_st
+              and type(st) == "table"
+              and (st.name == nil or st.name == "filesystem")
+              and type(st.path) == "string"
+              and is_valid_abs_dir_path(st.path)
+              and vim.fn.isdirectory(st.path) == 1
+            then
+              return true, canonical_dir(st.path) or st.path
+            end
+            return true, nil
+          end
+        end
+      end
+    end
+  end
+  return false, nil
+end
+
+local function is_other_live_nvim_in_cwd(target_cwd)
+  local real_target = canonical_dir(target_cwd)
+  if not real_target then
+    return false
+  end
+  local my_pid = vim.fn.getpid()
+
+  local active_dir = base_state_dir() .. "/active"
+  if is_safe_dir(active_dir) then
+    local req = uv.fs_scandir(active_dir)
+    if req then
+      while true do
+        local name, ftype = uv.fs_scandir_next(req)
+        if not name then
+          break
+        end
+        local pid_str = name:match("^(%d+)%.json$")
+        if pid_str and (ftype == nil or ftype == "file") then
+          local file_pid = tonumber(pid_str)
+          if file_pid and file_pid ~= my_pid then
+            local full = active_dir .. "/" .. name
+            local data = read_safe_json(full)
+            if data and data.pid == file_pid and type(data.cwd) == "string" then
+              local alive, is_dead = is_pid_alive(file_pid)
+              if alive then
+                local other_cwd = canonical_dir(data.cwd)
+                if other_cwd and other_cwd == real_target then
+                  return true
+                end
+              elseif is_dead then
+                pcall(uv.fs_unlink, full)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local ctx = herdr_context()
+  if ctx and is_safe_dir(ctx.dir) then
+    local req = uv.fs_scandir(ctx.dir)
+    if req then
+      while true do
+        local name, ftype = uv.fs_scandir_next(req)
+        if not name then
+          break
+        end
+        if name:match("^[0-9a-f]+%.json$") and (ftype == nil or ftype == "file") then
+          local full = ctx.dir .. "/" .. name
+          if full ~= ctx.meta_file then
+            local data = read_safe_json(full)
+            if data and type(data.pid) == "number" and data.pid ~= my_pid and type(data.cwd) == "string" then
+              local alive = is_pid_alive(data.pid)
+              if alive then
+                local other_cwd = canonical_dir(data.cwd)
+                if other_cwd and other_cwd == real_target then
+                  return true
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return false
+end
+
 local function atomic_write(path, content)
   if has_control_bytes(path) then
     return false
@@ -433,21 +631,50 @@ local function stop_timer()
     pcall(save_timer.close, save_timer)
   end
   save_timer = nil
+  save_due_at = nil
 end
 
+local function write_active_marker(cwd)
+  if not active or not (interactive_session or is_interactive()) or is_transient_edit() then
+    return false
+  end
+  local target = canonical_dir(cwd or vim.fn.getcwd())
+  if not target then
+    return false
+  end
+  local payload = {
+    pid = vim.fn.getpid(),
+    cwd = target,
+    updated_at = os.time(),
+  }
+  return atomic_write(active_marker_path(), vim.json.encode(payload) .. "\n")
+end
+
+---@param opts? table
 ---@return boolean
-function M.save()
+function M.save(opts)
   if not active or restoring or not (interactive_session or is_interactive()) or is_transient_edit() then
     return false
   end
+
+  write_active_marker()
 
   local persistence = get_persistence()
   if persistence and type(persistence.active) == "function" and not persistence.active() then
     return false
   end
 
+  local nt_open, nt_dir
+  if type(opts) == "table" and opts.neotree_open ~= nil then
+    nt_open = opts.neotree_open == true
+    nt_dir = opts.neotree_dir
+  else
+    nt_open, nt_dir = get_neotree_state()
+  end
+
   local has_files = #real_file_buffers() > 0
   if has_files then
+    cleanup_stray_dir_buffers()
     if persistence then
       with_safe_sessionoptions(function()
         pcall(persistence.save)
@@ -477,9 +704,12 @@ function M.save()
   local meta = {
     pane_id = ctx.pane_id,
     socket_path = ctx.socket_path,
+    pid = vim.fn.getpid(),
     cwd = vim.fn.getcwd(),
     session_file = session_file,
     open_dir = opened_with_dir_arg and not has_files,
+    neotree_open = nt_open,
+    neotree_dir = (type(nt_dir) == "string" and is_valid_abs_dir_path(nt_dir)) and nt_dir or vim.NIL,
     updated_at = os.time(),
   }
   return atomic_write(ctx.meta_file, vim.json.encode(meta) .. "\n")
@@ -489,14 +719,27 @@ local function schedule_save(delay_ms)
   if not active or restoring then
     return
   end
+  local delay = delay_ms or config.debounce_ms
+  local new_due = uv.now() + delay
+  if save_timer and not save_timer:is_closing() and save_due_at and save_due_at <= new_due then
+    return
+  end
   if not save_timer then
     save_timer = uv.new_timer()
   end
   if not save_timer or save_timer:is_closing() then
     return
   end
+  save_due_at = new_due
   save_timer:stop()
-  save_timer:start(delay_ms or config.debounce_ms, 0, vim.schedule_wrap(M.save))
+  save_timer:start(
+    delay,
+    0,
+    vim.schedule_wrap(function()
+      save_due_at = nil
+      M.save()
+    end)
+  )
 end
 
 local function handle_startup()
@@ -525,6 +768,22 @@ local function handle_startup()
     opened_with_dir_arg = true
   end
 
+  local saved_neotree_open = false
+  local saved_neotree_dir = nil
+  if is_herdr_restore and ctx then
+    local meta = read_safe_json(ctx.meta_file)
+    if meta and meta.neotree_open == true then
+      saved_neotree_open = true
+      if
+        type(meta.neotree_dir) == "string"
+        and is_valid_abs_dir_path(meta.neotree_dir)
+        and vim.fn.isdirectory(meta.neotree_dir) == 1
+      then
+        saved_neotree_dir = meta.neotree_dir
+      end
+    end
+  end
+
   restoring = true
   local restored = false
   local ok_restore = pcall(function()
@@ -536,26 +795,29 @@ local function handle_startup()
         restored = source_session_file(persistence, ctx.session_file)
       end
     elseif config.auto_restore and (argc == 0 or (config.auto_restore_on_dir and single_dir)) then
-      local cd_ok = true
-      if single_dir then
-        local target = vim.fn.fnamemodify(vim.fn.argv(0), ":p")
-        cd_ok = pcall(vim.api.nvim_set_current_dir, target)
-      end
-      if cd_ok then
-        local cwd_session = existing_cwd_session(persistence)
-        if cwd_session then
-          local dir_buf = single_dir and vim.api.nvim_get_current_buf() or nil
-          if config.cleanup_neotree then
-            pcall(vim.cmd, "Neotree close")
-          end
-          restored = source_session_file(persistence, cwd_session)
-          if
-            restored
-            and dir_buf
-            and vim.api.nvim_buf_is_valid(dir_buf)
-            and vim.fn.isdirectory(vim.api.nvim_buf_get_name(dir_buf)) == 1
-          then
-            pcall(vim.api.nvim_buf_delete, dir_buf, { force = true })
+      local effective_cwd = single_dir and vim.fn.fnamemodify(vim.fn.argv(0), ":p") or vim.fn.getcwd()
+      local skip_due_to_live = config.skip_cwd_restore_if_active and is_other_live_nvim_in_cwd(effective_cwd)
+      if not skip_due_to_live then
+        local cd_ok = true
+        if single_dir then
+          cd_ok = pcall(vim.api.nvim_set_current_dir, effective_cwd)
+        end
+        if cd_ok then
+          local cwd_session = existing_cwd_session(persistence)
+          if cwd_session then
+            local dir_buf = single_dir and vim.api.nvim_get_current_buf() or nil
+            if config.cleanup_neotree then
+              pcall(vim.cmd, "Neotree close")
+            end
+            restored = source_session_file(persistence, cwd_session)
+            if
+              restored
+              and dir_buf
+              and vim.api.nvim_buf_is_valid(dir_buf)
+              and vim.fn.isdirectory(vim.api.nvim_buf_get_name(dir_buf)) == 1
+            then
+              pcall(vim.api.nvim_buf_delete, dir_buf, { force = true })
+            end
           end
         end
       end
@@ -563,16 +825,36 @@ local function handle_startup()
   end)
   restoring = false
 
-  if ok_restore and restored and config.cleanup_neotree then
-    vim.schedule(function()
-      if package.loaded["neo-tree"] then
-        pcall(vim.cmd, "Neotree close")
-      end
-      cleanup_ghost_neotree_buffers()
-    end)
-  end
+  write_active_marker()
 
-  schedule_save(300)
+  local should_reopen_neotree = is_herdr_restore
+    and config.restore_neotree
+    and saved_neotree_open
+    and saved_neotree_dir ~= nil
+
+  if should_reopen_neotree then
+    vim.schedule(function()
+      if ok_restore and restored and config.cleanup_neotree then
+        cleanup_ghost_neotree_buffers()
+      end
+      local ok_cmd, nt_cmd = pcall(require, "neo-tree.command")
+      if ok_cmd and type(nt_cmd) == "table" and type(nt_cmd.execute) == "function" then
+        local action = (#real_file_buffers() > 0) and "show" or "focus"
+        pcall(nt_cmd.execute, { action = action, dir = saved_neotree_dir })
+      end
+      schedule_save(500)
+    end)
+  else
+    if ok_restore and restored and config.cleanup_neotree then
+      vim.schedule(function()
+        if package.loaded["neo-tree"] then
+          pcall(vim.cmd, "Neotree close")
+        end
+        cleanup_ghost_neotree_buffers()
+      end)
+    end
+    schedule_save(300)
+  end
 end
 
 function M.start()
@@ -586,7 +868,7 @@ function M.start()
   })
 
   vim.api.nvim_create_autocmd(
-    { "BufReadPost", "BufWritePost", "BufDelete", "WinEnter", "TabEnter", "DirChanged", "FocusLost" },
+    { "BufReadPost", "BufWritePost", "BufDelete", "WinEnter", "WinClosed", "TabEnter", "FocusLost" },
     {
       group = group,
       callback = function()
@@ -594,6 +876,14 @@ function M.start()
       end,
     }
   )
+
+  vim.api.nvim_create_autocmd("DirChanged", {
+    group = group,
+    callback = function()
+      write_active_marker()
+      schedule_save(config.debounce_ms)
+    end,
+  })
 
   vim.api.nvim_create_autocmd("CursorHold", {
     group = group,
@@ -606,16 +896,18 @@ function M.start()
     group = group,
     callback = function()
       stop_timer()
+      local nt_open, nt_dir = get_neotree_state()
       if config.cleanup_neotree and package.loaded["neo-tree"] then
         pcall(vim.cmd, "Neotree close")
       end
-      M.save()
+      M.save({ neotree_open = nt_open, neotree_dir = nt_dir })
     end,
   })
 
   vim.api.nvim_create_autocmd("VimLeave", {
     group = group,
     callback = function()
+      remove_active_marker()
       local persistence = get_persistence()
       local p_stopped = persistence and type(persistence.active) == "function" and not persistence.active()
       -- Clean user quit (:q, :qa, :wq, ZZ) has exiting == 0 and dying == 0.
@@ -635,6 +927,7 @@ function M.stop()
   if persistence and type(persistence.stop) == "function" then
     pcall(persistence.stop)
   end
+  remove_active_marker()
   clear_herdr_state()
 end
 
@@ -648,6 +941,7 @@ function M.status()
   local ctx = herdr_context()
   local persistence = get_persistence()
   local cwd_file = existing_cwd_session(persistence)
+  local nt_open, nt_dir = get_neotree_state()
   return {
     active = active,
     in_herdr = ctx ~= nil,
@@ -660,6 +954,9 @@ function M.status()
     using_persistence_nvim = persistence ~= nil,
     has_herdr_session = ctx ~= nil and is_safe_session_file(ctx.session_file),
     has_cwd_session = cwd_file ~= nil,
+    other_live_nvim_in_cwd = is_other_live_nvim_in_cwd(vim.fn.getcwd()),
+    neotree_open = nt_open,
+    neotree_dir = nt_dir,
   }
 end
 
