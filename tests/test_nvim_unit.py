@@ -141,6 +141,14 @@ vim.cmd("runtime plugin/herdr-nvim-session.lua")
             time.sleep(0.05)
         raise AssertionError(f"Timed out waiting for {path}; output:\n{self.output_text()}")
 
+    def probe_buf_line(self, probe_path: Path) -> str:
+        self.send_ex(
+            "lua vim.fn.writefile({vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') "
+            f".. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe_path))})"
+        )
+        self.wait_for_file(probe_path)
+        return probe_path.read_text(encoding="utf-8").strip()
+
     def close_pty(self) -> None:
         self._stop_drain.set()
         if self._drain_thread is not None:
@@ -253,13 +261,8 @@ class TestNvimModuleUnit(unittest.TestCase):
             self.herdr_env("w1:p1", {"HERDR_NVIM_RESTORE": "1"}),
         )
         try:
-            probe1 = self.tmp / "probe1.txt"
             time.sleep(0.6)
-            r1.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe1))})"
-            )
-            r1.wait_for_file(probe1)
-            self.assertEqual(probe1.read_text(encoding="utf-8").strip(), "beta.lua:40")
+            self.assertEqual(r1.probe_buf_line(self.tmp / "probe1.txt"), "beta.lua:40")
             r1.send_ex("qa!")
             r1.wait_exit()
             self.assertFalse((self.pane_dir / f"{p1_stem}.json").exists())
@@ -275,13 +278,8 @@ class TestNvimModuleUnit(unittest.TestCase):
             self.herdr_env("w1:p2", {"HERDR_NVIM_RESTORE": "1"}),
         )
         try:
-            probe2 = self.tmp / "probe2.txt"
             time.sleep(0.6)
-            r2.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe2))})"
-            )
-            r2.wait_for_file(probe2)
-            self.assertEqual(probe2.read_text(encoding="utf-8").strip(), "gamma.lua:33")
+            self.assertEqual(r2.probe_buf_line(self.tmp / "probe2.txt"), "gamma.lua:33")
             r2.send_ex("qa!")
             r2.wait_exit()
         finally:
@@ -302,13 +300,8 @@ class TestNvimModuleUnit(unittest.TestCase):
 
         r_dir = NvimPtySession(self.proj, self.tmp, self.state_dir, ["."], self.herdr_env("w1:p4"))
         try:
-            probe = self.tmp / "probe_dir.txt"
             time.sleep(0.6)
-            r_dir.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe))})"
-            )
-            r_dir.wait_for_file(probe)
-            self.assertEqual(probe.read_text(encoding="utf-8").strip(), "beta.lua:22")
+            self.assertEqual(r_dir.probe_buf_line(self.tmp / "probe_dir.txt"), "beta.lua:22")
             r_dir.send_ex("qa!")
             r_dir.wait_exit()
         finally:
@@ -316,13 +309,8 @@ class TestNvimModuleUnit(unittest.TestCase):
 
         r_plain = NvimPtySession(self.proj, self.tmp, self.state_dir, [], self.herdr_env("w1:p4"))
         try:
-            probe = self.tmp / "probe_plain.txt"
             time.sleep(0.6)
-            r_plain.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe))})"
-            )
-            r_plain.wait_for_file(probe)
-            self.assertEqual(probe.read_text(encoding="utf-8").strip(), "beta.lua:22")
+            self.assertEqual(r_plain.probe_buf_line(self.tmp / "probe_plain.txt"), "beta.lua:22")
             r_plain.send_ex("qa!")
             r_plain.wait_exit()
         finally:
@@ -388,13 +376,8 @@ class TestNvimModuleUnit(unittest.TestCase):
             call_setup=False,
         )
         try:
-            probe = self.tmp / "probe_zero_cfg.txt"
             time.sleep(0.6)
-            r.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe))})"
-            )
-            r.wait_for_file(probe)
-            self.assertEqual(probe.read_text(encoding="utf-8").strip(), "gamma.lua:42")
+            self.assertEqual(r.probe_buf_line(self.tmp / "probe_zero_cfg.txt"), "gamma.lua:42")
             r.send_ex("qa!")
             r.wait_exit()
             self.assertFalse((self.pane_dir / f"{p7_stem}.json").exists())
@@ -602,18 +585,8 @@ class TestNvimModuleUnit(unittest.TestCase):
         )
         try:
             time.sleep(0.8)
-            p1_probe = self.tmp / "probe_r1_multi.txt"
-            p2_probe = self.tmp / "probe_r2_multi.txt"
-            r1.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(p1_probe))})"
-            )
-            r2.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(p2_probe))})"
-            )
-            r1.wait_for_file(p1_probe)
-            r2.wait_for_file(p2_probe)
-            self.assertEqual(p1_probe.read_text(encoding="utf-8").strip(), "alpha.lua:25")
-            self.assertEqual(p2_probe.read_text(encoding="utf-8").strip(), "beta.lua:30")
+            self.assertEqual(r1.probe_buf_line(self.tmp / "probe_r1_multi.txt"), "alpha.lua:25")
+            self.assertEqual(r2.probe_buf_line(self.tmp / "probe_r2_multi.txt"), "beta.lua:30")
             r1.send_ex("qa!")
             r2.send_ex("qa!")
             r1.wait_exit()
@@ -626,12 +599,8 @@ class TestNvimModuleUnit(unittest.TestCase):
         r3 = NvimPtySession(self.proj, self.tmp, self.state_dir, ["."], self.herdr_env("w1:p22"))
         try:
             time.sleep(0.7)
-            p3_probe = self.tmp / "probe_r3_after_quit.txt"
-            r3.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t')}}, {json.dumps(str(p3_probe))})"
-            )
-            r3.wait_for_file(p3_probe)
-            self.assertIn(p3_probe.read_text(encoding="utf-8").strip(), {"alpha.lua", "beta.lua"})
+            restored_name = r3.probe_buf_line(self.tmp / "probe_r3_after_quit.txt").split(":", 1)[0]
+            self.assertIn(restored_name, {"alpha.lua", "beta.lua"})
             r3.send_ex("qa!")
             r3.wait_exit()
         finally:
@@ -662,12 +631,7 @@ class TestNvimModuleUnit(unittest.TestCase):
         r = NvimPtySession(self.proj, self.tmp, self.state_dir, ["."], self.herdr_env("w1:p24"))
         try:
             time.sleep(0.7)
-            probe = self.tmp / "probe_dead_pid.txt"
-            r.send_ex(
-                f"lua vim.fn.writefile({{vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]}}, {json.dumps(str(probe))})"
-            )
-            r.wait_for_file(probe)
-            self.assertEqual(probe.read_text(encoding="utf-8").strip(), "gamma.lua:19")
+            self.assertEqual(r.probe_buf_line(self.tmp / "probe_dead_pid.txt"), "gamma.lua:19")
             self.assertFalse(stale_pid_file.exists(), "Stale dead PID marker should have been pruned!")
             r.send_ex("qa!")
             r.wait_exit()

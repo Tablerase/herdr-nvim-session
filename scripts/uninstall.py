@@ -28,31 +28,31 @@ TMP_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:json|vim)\.tmp\.[0-9a-zA-Z_]+$")
 ACTIVE_TMP_NAME_RE = re.compile(r"^[1-9][0-9]*\.json\.tmp\.[0-9a-zA-Z_]+$")
 
 
+def _xdg_dir(env_var: str, *fallback_parts: str) -> Path:
+    val = os.environ.get(env_var)
+    return Path(val) if val else Path.home().joinpath(*fallback_parts)
+
+
 def default_state_dir() -> Path:
     """Resolve the Neovim state directory used by herdr-nvim-session."""
     override = os.environ.get("HERDR_NVIM_STATE_DIR")
-    if override:
-        return Path(override)
-    xdg_state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(xdg_state) / "nvim" / "herdr-nvim-session"
+    return Path(override) if override else _xdg_dir("XDG_STATE_HOME", ".local", "state") / "nvim" / "herdr-nvim-session"
 
 
 def default_nvim_config_dir() -> Path:
     """Resolve the user's Neovim config directory."""
-    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(xdg_cfg) / "nvim"
+    return _xdg_dir("XDG_CONFIG_HOME", ".config") / "nvim"
 
 
 def default_herdr_config_dir() -> Path:
     """Resolve the user's Herdr config directory."""
-    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(xdg_cfg) / "herdr"
+    return _xdg_dir("XDG_CONFIG_HOME", ".config") / "herdr"
 
 
 def _forbidden_roots() -> set[Path]:
     home = Path.home().resolve()
-    xdg_state = Path(os.environ.get("XDG_STATE_HOME") or (home / ".local" / "state"))
-    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+    xdg_state = _xdg_dir("XDG_STATE_HOME", ".local", "state")
+    xdg_cfg = _xdg_dir("XDG_CONFIG_HOME", ".config")
     return {
         Path("/").resolve(),
         home,
@@ -168,19 +168,15 @@ def is_plugin_vim_session_file(path: Path) -> bool:
     return first_line == b"let SessionLoad = 1"
 
 
-def is_plugin_tmp_file(path: Path) -> bool:
-    """Verify path is a non-symlink regular temp file written by herdr-nvim-session."""
-    if not TMP_NAME_RE.match(path.name):
+def _is_owned_regular_matching(path: Path, pattern: re.Pattern[str]) -> bool:
+    """Verify path is a non-symlink regular file owned by current uid matching pattern."""
+    if not pattern.match(path.name):
         return False
     try:
         st = path.lstat()
     except OSError:
         return False
-    if not stat.S_ISREG(st.st_mode):
-        return False
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        return False
-    return True
+    return stat.S_ISREG(st.st_mode) and (not hasattr(os, "getuid") or st.st_uid == os.getuid())
 
 
 def is_plugin_active_file(path: Path) -> bool:
@@ -198,24 +194,7 @@ def is_plugin_active_file(path: Path) -> bool:
         return False
     pid = data.get("pid")
     cwd = data.get("cwd")
-    if type(pid) is not int or str(pid) != path.stem:
-        return False
-    return isinstance(cwd, str) and os.path.isabs(cwd)
-
-
-def is_plugin_active_tmp_file(path: Path) -> bool:
-    """Verify path is a non-symlink regular temp file under active/."""
-    if not ACTIVE_TMP_NAME_RE.match(path.name):
-        return False
-    try:
-        st = path.lstat()
-    except OSError:
-        return False
-    if not stat.S_ISREG(st.st_mode):
-        return False
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        return False
-    return True
+    return type(pid) is int and str(pid) == path.stem and isinstance(cwd, str) and os.path.isabs(cwd)
 
 
 def collect_state_cleanup_items(state_dir: Path) -> tuple[list[Path], list[Path], list[Path]]:
@@ -268,12 +247,14 @@ def collect_state_cleanup_items(state_dir: Path) -> tuple[list[Path], list[Path]
             if is_socket_dir and (
                 is_plugin_json_file(entry)
                 or is_plugin_vim_session_file(entry)
-                or is_plugin_tmp_file(entry)
+                or _is_owned_regular_matching(entry, TMP_NAME_RE)
             ):
                 files_to_delete.append(entry)
-            elif is_cwd_dir and (is_plugin_vim_session_file(entry) or is_plugin_tmp_file(entry)):
+            elif is_cwd_dir and (is_plugin_vim_session_file(entry) or _is_owned_regular_matching(entry, TMP_NAME_RE)):
                 files_to_delete.append(entry)
-            elif is_active_dir and (is_plugin_active_file(entry) or is_plugin_active_tmp_file(entry)):
+            elif is_active_dir and (
+                is_plugin_active_file(entry) or _is_owned_regular_matching(entry, ACTIVE_TMP_NAME_RE)
+            ):
                 files_to_delete.append(entry)
             else:
                 skipped_foreign.append(entry)
@@ -592,33 +573,26 @@ def run_uninstall(
     plugin_mode = detect_herdr_plugin_mode(resolved_herdr)
     nvim_refs = find_nvim_config_references(nvim_cfg_dir)
 
+    def make_plan(keep_herdr: bool, purge: bool) -> dict:
+        return build_plan(
+            plugin_mode=plugin_mode,
+            keep_herdr_plugin=keep_herdr,
+            purge_state=purge,
+            state_dir=state_dir,
+            plugin_config_dir=plugin_cfg_dir,
+            herdr_config_dir=herdr_cfg_dir,
+            nvim_references=nvim_refs,
+        )
+
     try:
         if args.dry_run:
-            plan = build_plan(
-                plugin_mode=plugin_mode,
-                keep_herdr_plugin=args.keep_herdr_plugin,
-                purge_state=args.purge_state,
-                state_dir=state_dir,
-                plugin_config_dir=plugin_cfg_dir,
-                herdr_config_dir=herdr_cfg_dir,
-                nvim_references=nvim_refs,
-            )
-            print(format_plan(plan))
+            print(format_plan(make_plan(args.keep_herdr_plugin, args.purge_state)))
             print("\nDry run only: no changes were made.")
             return 0
 
         tty = sys.stdin.isatty() if is_tty is None else is_tty
         if not args.yes and not tty:
-            plan = build_plan(
-                plugin_mode=plugin_mode,
-                keep_herdr_plugin=args.keep_herdr_plugin,
-                purge_state=args.purge_state,
-                state_dir=state_dir,
-                plugin_config_dir=plugin_cfg_dir,
-                herdr_config_dir=herdr_cfg_dir,
-                nvim_references=nvim_refs,
-            )
-            print(format_plan(plan))
+            print(format_plan(make_plan(args.keep_herdr_plugin, args.purge_state)))
             print("Not a terminal: pass --yes to apply or --dry-run to preview.", file=sys.stderr)
             return 2
 
@@ -626,41 +600,19 @@ def run_uninstall(
         purge_state = args.purge_state
 
         if not args.yes:
-            initial_plan = build_plan(
-                plugin_mode=plugin_mode,
-                keep_herdr_plugin=keep_herdr,
-                purge_state=purge_state,
-                state_dir=state_dir,
-                plugin_config_dir=plugin_cfg_dir,
-                herdr_config_dir=herdr_cfg_dir,
-                nvim_references=nvim_refs,
-            )
-            print(format_plan(initial_plan))
+            print(format_plan(make_plan(keep_herdr, purge_state)))
             print()
             if not keep_herdr and plugin_mode is not None:
                 if not prompt_yes_no(f"Remove Herdr plugin '{PLUGIN_ID}'?", default_yes=True):
                     keep_herdr = True
             if not args.purge_state and not args.keep_state and (state_dir.exists() or plugin_cfg_dir.exists()):
-                targets_desc = []
-                if state_dir.exists():
-                    targets_desc.append(str(state_dir))
-                if plugin_cfg_dir.exists():
-                    targets_desc.append(str(plugin_cfg_dir))
+                targets_desc = [str(p) for p in (state_dir, plugin_cfg_dir) if p.exists()]
                 purge_state = prompt_yes_no(
                     f"Also delete verified plugin session files in ({', '.join(targets_desc)})?",
                     default_yes=False,
                 )
 
-        final_plan = build_plan(
-            plugin_mode=plugin_mode,
-            keep_herdr_plugin=keep_herdr,
-            purge_state=purge_state,
-            state_dir=state_dir,
-            plugin_config_dir=plugin_cfg_dir,
-            herdr_config_dir=herdr_cfg_dir,
-            nvim_references=nvim_refs,
-        )
-
+        final_plan = make_plan(keep_herdr, purge_state)
         actions_done = execute_plan(final_plan, herdr_bin=resolved_herdr or herdr_bin)
     except (ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"Uninstall aborted: {exc}", file=sys.stderr)

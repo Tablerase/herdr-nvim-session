@@ -193,6 +193,14 @@ def wait_startup_plugin_log(
     raise AssertionError(f"Timed out waiting for startup plugin log; saw: {last_logs}")
 
 
+SWAP_TOKENS = ("E325", "W325", "Swap file", "ATTENTION")
+
+
+def assert_no_swap_prompt(label: str, text: str, extra: tuple[str, ...] = ()) -> None:
+    for bad_tok in (*SWAP_TOKENS, *extra):
+        assert bad_tok not in text, f"{label} triggered unexpected prompt/leak ({bad_tok!r}):\n{text}"
+
+
 def nvim_ex(sock: Path, pane_id: str, *cmds: str) -> None:
     for cmd in cmds:
         rpc(sock, "pane.send_keys", {"pane_id": pane_id, "keys": ["esc"]})
@@ -429,10 +437,7 @@ def main() -> int:
             wait_nvim_running(sock_path, pane2, timeout=10.0)
             time.sleep(2.0)
             p2_fresh = pane_visible(sock_path, pane2)
-            for bad_tok in ("E325", "W325", "Swap file", "ATTENTION", "AAAA "):
-                assert bad_tok not in p2_fresh, (
-                    f"Second live instance at same root triggered collision ({bad_tok!r}):\n{p2_fresh}"
-                )
+            assert_no_swap_prompt("Second live instance at same root", p2_fresh, extra=("AAAA ",))
             print("    PASS: Second live `nvim .` at same root skipped shared restore with ZERO swapfile collision!")
 
             # Now open dir_b/b_only.lua + Neo-tree at dir_b in pane2
@@ -456,10 +461,8 @@ def main() -> int:
             wait_nvim_running(sock_path, pane2, timeout=15.0)
             p1_multi = wait_pane_text(sock_path, pane1, "AAAA 12", timeout=12.0)
             p2_multi = wait_pane_text(sock_path, pane2, "BBBB 17", timeout=12.0)
-            for label, txt in [("pane1", p1_multi), ("pane2", p2_multi)]:
-                for bad_tok in ("E325", "W325", "Swap file", "ATTENTION"):
-                    assert bad_tok not in txt, f"{label} had swapfile warning on multi-instance restore:\n{txt}"
-            assert "BBBB " not in p1_multi and "AAAA " not in p2_multi, "Same-root panes leaked buffers into each other!"
+            assert_no_swap_prompt("pane1 multi-instance restore", p1_multi, extra=("BBBB ",))
+            assert_no_swap_prompt("pane2 multi-instance restore", p2_multi, extra=("AAAA ",))
 
             # Probe live Neo-tree window state.path in both panes to verify exact Neo-tree directories!
             nt_probe1 = proj_dir / ".nt_probe1.txt"

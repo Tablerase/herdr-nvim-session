@@ -233,16 +233,6 @@ def _is_valid_pid(pid: object) -> bool:
     return type(pid) is int and pid > 0
 
 
-def parse_linux_stat_pgrp(text: str) -> int | None:
-    """Extract the process group ID from a Linux /proc/<pid>/stat line."""
-    try:
-        _, rest = text.rsplit(") ", 1)
-        fields = rest.split()
-        return int(fields[2])
-    except Exception:
-        return None
-
-
 def parse_ps_has_children(output: str, parent_pid: int) -> bool:
     """Return True if any line of `ps -ax -o ppid=` matches parent_pid."""
     target = str(parent_pid)

@@ -116,15 +116,6 @@ class TestStateDirAndCommands(unittest.TestCase):
 
 
 class TestProcessParsing(unittest.TestCase):
-    def test_parse_linux_stat_pgrp_normal_and_spaces_parens(self):
-        normal = "1234 (bash) S 1000 1234 1234 34816 1234 4194304 100 0 0 0 1 0 0 0 20 0 1 0 999 0 0"
-        self.assertEqual(restore.parse_linux_stat_pgrp(normal), 1234)
-
-        tricky = "5678 (my ) weird proc) S 1000 9876 5678 34816 9876 4194304 0"
-        self.assertEqual(restore.parse_linux_stat_pgrp(tricky), 9876)
-
-        self.assertIsNone(restore.parse_linux_stat_pgrp("malformed"))
-
     def test_parse_ps_has_children(self):
         ps_out = "  PPID\n     1\n   420\n  4200\n"
         self.assertTrue(restore.parse_ps_has_children(ps_out, 420))

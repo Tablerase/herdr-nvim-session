@@ -22,6 +22,8 @@ local DEFAULTS = {
 local MAX_JSON_BYTES = 65536
 
 local config = vim.deepcopy(DEFAULTS)
+local ignored_ft_set = {}
+local ignored_name_set = {}
 local configured = false
 local active = false
 local interactive_session = false
@@ -39,15 +41,19 @@ local function to_set(list)
   return set
 end
 
+local function refresh_ignore_sets()
+  ignored_ft_set = to_set(config.ignored_filetypes)
+  ignored_name_set = to_set(config.ignored_basenames)
+end
+
+refresh_ignore_sets()
+
 local function has_control_bytes(s)
   return type(s) ~= "string" or s:find("[\r\n%z]") ~= nil
 end
 
 local function is_valid_abs_dir_path(p)
-  if type(p) ~= "string" or p == "" or has_control_bytes(p) then
-    return false
-  end
-  return p:sub(1, 1) == "/"
+  return type(p) == "string" and p ~= "" and not has_control_bytes(p) and p:sub(1, 1) == "/"
 end
 
 local function base_state_dir()
@@ -61,42 +67,25 @@ local function base_state_dir()
   return vim.fn.stdpath("state") .. "/herdr-nvim-session"
 end
 
-local function is_safe_dir(dir)
-  if has_control_bytes(dir) then
-    return false
-  end
-  local st = uv.fs_lstat(dir)
-  if not st or st.type ~= "directory" then
+local function is_owned_private_stat(st, expected_type)
+  if not st or st.type ~= expected_type then
     return false
   end
   if uv.getuid and st.uid ~= uv.getuid() then
     return false
   end
-  if bit and bit.band(st.mode, tonumber("022", 8)) ~= 0 then
-    return false
-  end
-  return true
+  return not (bit and bit.band(st.mode, tonumber("022", 8)) ~= 0)
+end
+
+local function is_safe_dir(dir)
+  return not has_control_bytes(dir) and is_owned_private_stat(uv.fs_lstat(dir), "directory")
 end
 
 local function is_safe_session_file(file)
   if has_control_bytes(file) then
     return false
   end
-  local parent = vim.fn.fnamemodify(file, ":h")
-  if not is_safe_dir(parent) then
-    return false
-  end
-  local st = uv.fs_lstat(file)
-  if not st or st.type ~= "file" then
-    return false
-  end
-  if uv.getuid and st.uid ~= uv.getuid() then
-    return false
-  end
-  if bit and bit.band(st.mode, tonumber("022", 8)) ~= 0 then
-    return false
-  end
-  return true
+  return is_safe_dir(vim.fn.fnamemodify(file, ":h")) and is_owned_private_stat(uv.fs_lstat(file), "file")
 end
 
 local function mkdir_secure(dir)
@@ -203,18 +192,15 @@ local function is_transient_edit()
     return true
   end
 
-  local ignored_ft = to_set(config.ignored_filetypes)
-  local ignored_names = to_set(config.ignored_basenames)
-
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_valid(buf) then
-      if ignored_ft[vim.bo[buf].filetype] then
+      if ignored_ft_set[vim.bo[buf].filetype] then
         return true
       end
       local name = vim.api.nvim_buf_get_name(buf)
       if name ~= "" then
         local base = vim.fn.fnamemodify(name, ":t")
-        if ignored_names[base] or has_ignored_prefix(name, config.ignored_path_prefixes) then
+        if ignored_name_set[base] or has_ignored_prefix(name, config.ignored_path_prefixes) then
           return true
         end
       end
@@ -227,7 +213,7 @@ local function is_transient_edit()
     if type(arg) == "string" and arg ~= "" then
       local base = vim.fn.fnamemodify(arg, ":t")
       local full = vim.fn.fnamemodify(arg, ":p")
-      if ignored_names[base] or has_ignored_prefix(arg, config.ignored_path_prefixes) or has_ignored_prefix(full, config.ignored_path_prefixes) then
+      if ignored_name_set[base] or has_ignored_prefix(arg, config.ignored_path_prefixes) or has_ignored_prefix(full, config.ignored_path_prefixes) then
         return true
       end
     end
@@ -236,8 +222,6 @@ local function is_transient_edit()
 end
 
 local function real_file_buffers()
-  local ignored_ft = to_set(config.ignored_filetypes)
-  local ignored_names = to_set(config.ignored_basenames)
   local bufs = {}
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_valid(b) and vim.bo[b].buflisted and vim.bo[b].buftype == "" then
@@ -245,8 +229,8 @@ local function real_file_buffers()
       local name = vim.api.nvim_buf_get_name(b)
       local base = name ~= "" and vim.fn.fnamemodify(name, ":t") or ""
       if
-        not ignored_ft[ft]
-        and not ignored_names[base]
+        not ignored_ft_set[ft]
+        and not ignored_name_set[base]
         and not has_ignored_prefix(name, config.ignored_path_prefixes)
         and name ~= ""
         and vim.fn.isdirectory(name) == 0
@@ -292,14 +276,7 @@ local function read_safe_json(path)
     return nil
   end
   local fst = uv.fs_fstat(fd)
-  if
-    not fst
-    or fst.type ~= "file"
-    or (uv.getuid and fst.uid ~= uv.getuid())
-    or (bit and bit.band(fst.mode, tonumber("022", 8)) ~= 0)
-    or fst.size <= 0
-    or fst.size > MAX_JSON_BYTES
-  then
+  if not is_owned_private_stat(fst, "file") or fst.size <= 0 or fst.size > MAX_JSON_BYTES then
     pcall(uv.fs_close, fd)
     return nil
   end
@@ -382,73 +359,71 @@ local function get_neotree_state()
   return false, nil
 end
 
+local function scan_dir_for_live_cwd(dir, real_target, my_pid, opts)
+  if not is_safe_dir(dir) then
+    return false
+  end
+  local req = uv.fs_scandir(dir)
+  if not req then
+    return false
+  end
+  while true do
+    local name, ftype = uv.fs_scandir_next(req)
+    if not name then
+      break
+    end
+    local cap = name:match(opts.pattern)
+    if cap and (ftype == nil or ftype == "file") then
+      local full = dir .. "/" .. name
+      if full ~= opts.skip_path then
+        local file_pid = opts.pid_from_name and tonumber(cap) or nil
+        if not opts.pid_from_name or (file_pid and file_pid ~= my_pid) then
+          local data = read_safe_json(full)
+          local pid = data and data.pid or nil
+          if
+            type(pid) == "number"
+            and pid ~= my_pid
+            and (not file_pid or pid == file_pid)
+            and type(data.cwd) == "string"
+          then
+            local alive, is_dead = is_pid_alive(pid)
+            if alive then
+              if canonical_dir(data.cwd) == real_target then
+                return true
+              end
+            elseif is_dead and opts.prune_dead then
+              pcall(uv.fs_unlink, full)
+            end
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
 local function is_other_live_nvim_in_cwd(target_cwd)
   local real_target = canonical_dir(target_cwd)
   if not real_target then
     return false
   end
   local my_pid = vim.fn.getpid()
-
-  local active_dir = base_state_dir() .. "/active"
-  if is_safe_dir(active_dir) then
-    local req = uv.fs_scandir(active_dir)
-    if req then
-      while true do
-        local name, ftype = uv.fs_scandir_next(req)
-        if not name then
-          break
-        end
-        local pid_str = name:match("^(%d+)%.json$")
-        if pid_str and (ftype == nil or ftype == "file") then
-          local file_pid = tonumber(pid_str)
-          if file_pid and file_pid ~= my_pid then
-            local full = active_dir .. "/" .. name
-            local data = read_safe_json(full)
-            if data and data.pid == file_pid and type(data.cwd) == "string" then
-              local alive, is_dead = is_pid_alive(file_pid)
-              if alive then
-                local other_cwd = canonical_dir(data.cwd)
-                if other_cwd and other_cwd == real_target then
-                  return true
-                end
-              elseif is_dead then
-                pcall(uv.fs_unlink, full)
-              end
-            end
-          end
-        end
-      end
-    end
+  if
+    scan_dir_for_live_cwd(base_state_dir() .. "/active", real_target, my_pid, {
+      pattern = "^(%d+)%.json$",
+      pid_from_name = true,
+      prune_dead = true,
+    })
+  then
+    return true
   end
-
   local ctx = herdr_context()
-  if ctx and is_safe_dir(ctx.dir) then
-    local req = uv.fs_scandir(ctx.dir)
-    if req then
-      while true do
-        local name, ftype = uv.fs_scandir_next(req)
-        if not name then
-          break
-        end
-        if name:match("^[0-9a-f]+%.json$") and (ftype == nil or ftype == "file") then
-          local full = ctx.dir .. "/" .. name
-          if full ~= ctx.meta_file then
-            local data = read_safe_json(full)
-            if data and type(data.pid) == "number" and data.pid ~= my_pid and type(data.cwd) == "string" then
-              local alive = is_pid_alive(data.pid)
-              if alive then
-                local other_cwd = canonical_dir(data.cwd)
-                if other_cwd and other_cwd == real_target then
-                  return true
-                end
-              end
-            end
-          end
-        end
-      end
-    end
+  if ctx then
+    return scan_dir_for_live_cwd(ctx.dir, real_target, my_pid, {
+      pattern = "^([0-9a-f]+)%.json$",
+      skip_path = ctx.meta_file,
+    })
   end
-
   return false
 end
 
@@ -464,9 +439,8 @@ local function atomic_write(path, content)
   local flags = bit
       and bit.bor(uv.constants.O_CREAT, uv.constants.O_EXCL, uv.constants.O_WRONLY, uv.constants.O_NOFOLLOW or 0)
     or "wx"
-  local fd, open_err = uv.fs_open(tmp, flags, tonumber("600", 8))
+  local fd = uv.fs_open(tmp, flags, tonumber("600", 8))
   if not fd then
-    local _ = open_err
     return false
   end
   local ok_write = uv.fs_write(fd, content, -1)
@@ -573,15 +547,19 @@ local function cleanup_ghost_neotree_buffers()
   end
 end
 
+local function fire_session_event(persistence, event)
+  if persistence and type(persistence.fire) == "function" then
+    pcall(persistence.fire, event)
+  else
+    pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "HerdrSession" .. event })
+  end
+end
+
 local function source_session_file(persistence, file)
   if not file or has_control_bytes(file) or not is_safe_session_file(file) then
     return false
   end
-  if persistence and type(persistence.fire) == "function" then
-    pcall(persistence.fire, "LoadPre")
-  else
-    pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "HerdrSessionLoadPre" })
-  end
+  fire_session_event(persistence, "LoadPre")
   local ok = pcall(vim.api.nvim_cmd, {
     cmd = "source",
     args = { file },
@@ -589,11 +567,7 @@ local function source_session_file(persistence, file)
     magic = { file = false, bar = false },
   }, {})
   cleanup_ghost_neotree_buffers()
-  if persistence and type(persistence.fire) == "function" then
-    pcall(persistence.fire, "LoadPost")
-  else
-    pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "HerdrSessionLoadPost" })
-  end
+  fire_session_event(persistence, "LoadPost")
   return ok
 end
 
@@ -964,6 +938,7 @@ end
 function M.setup(opts)
   configured = true
   config = vim.tbl_deep_extend("force", vim.deepcopy(DEFAULTS), opts or {})
+  refresh_ignore_sets()
   M.start()
   if vim.v.vim_did_enter == 1 then
     handle_startup()

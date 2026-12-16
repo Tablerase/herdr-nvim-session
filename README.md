@@ -6,7 +6,7 @@
 > **Thin Wrapper / Glue Plugin:**
 > `herdr-nvim-session` does **not** reinvent terminal multiplexing or Neovim session storage.
 >
-> It is a small **glue wrapper (~850 lines)** that wires together existing, battle-tested work by other authors
+> It is a small **glue wrapper** (zero third-party runtime dependencies) that wires together existing, battle-tested work by other authors
 > so Neovim automatically reopens in its original Herdr panes after a reboot or server restart.
 
 ---
