@@ -171,8 +171,14 @@ vim.cmd("runtime plugin/herdr-nvim-session.lua")
         self.init_lua.unlink(missing_ok=True)
 
 
-@unittest.skipUnless(shutil.which("nvim"), "nvim executable is required")
 class TestNvimModuleUnit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not shutil.which("nvim"):
+            if os.environ.get("CI") == "1":
+                raise RuntimeError("nvim executable is required under CI=1 (refusing silent skip)")
+            raise unittest.SkipTest("nvim executable is required")
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="herdr-nvim-unit-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)

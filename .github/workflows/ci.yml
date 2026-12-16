@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
+    tags: ["v*"]
   pull_request:
+    branches: [main, develop]
 
 permissions:
   contents: read
@@ -58,4 +60,66 @@ jobs:
           python3 -I -c "import tomllib; data = tomllib.load(open('herdr-plugin.toml', 'rb')); assert data['id'] == 'tablerase.herdr-nvim-session'"
 
       - name: Run unit tests
-        run: python3 -m unittest discover -s tests -p 'test_*_unit.py' -v
+        env:
+          CI: "1"
+        run: python3 -B -m unittest discover -s tests -p 'test_*_unit.py' -v
+
+  release:
+    name: GitHub Release
+    needs: unit-tests
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify manifest version matches tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 -I - <<'PY'
+          import os, sys, tomllib
+
+          tag = os.environ["TAG_NAME"]
+          expected = tag.removeprefix("v")
+          with open("herdr-plugin.toml", "rb") as fh:
+              manifest = tomllib.load(fh)
+          actual = manifest.get("version")
+          if actual != expected:
+              print(f"Tag {tag!r} does not match herdr-plugin.toml version {actual!r}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified herdr-plugin.toml version {actual!r} matches tag {tag!r}")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          version = os.environ["TAG_NAME"].removeprefix("v")
+          changelog_path = Path("CHANGELOG.md")
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=\n## \[|\n---\n|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              match = pattern.search(text)
+              if match and match.group(1).strip():
+                  Path("release-notes.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
+          PY
+          if [ -s release-notes.md ]; then
+            gh release create "$TAG_NAME" --title "$TAG_NAME" --notes-file release-notes.md
+          else
+            gh release create "$TAG_NAME" --title "$TAG_NAME" --generate-notes
+          fi

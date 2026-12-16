@@ -104,6 +104,12 @@ You only need `opts = { ... }` or `require("herdr-nvim-session").setup({ ... })`
 
 To opt out of automatic setup on `VimEnter`, set `vim.g.herdr_nvim_session_disable_auto_setup = true` before startup.
 
+## Updating
+
+- **Herdr plugin:** Run `herdr plugin update` (or `herdr plugin update tablerase.herdr-nvim-session`). To pin a specific release tag instead of tracking `main`, install with `herdr plugin install --ref v0.1.0 Tablerase/herdr-nvim-session`.
+- **Neovim plugin:** Update via your plugin manager (`:Lazy update` in LazyVim/`lazy.nvim`, `:lua vim.pack.update()` in Neovim 0.12+, or `:PlugUpdate`).
+- **Release notes:** See [CHANGELOG.md](CHANGELOG.md) and GitHub Releases (`v*` SemVer tags).
+
 ## Uninstall
 
 ### Quick manual uninstall
