@@ -1,5 +1,5 @@
 id = "tablerase.herdr-nvim-session"
-name = "herdr-nvim-session"
+name = "Neovim Sessions"
 version = "0.1.0"
 min_herdr_version = "0.9.1"
 description = "Persist and automatically restore Neovim sessions per Herdr pane across restarts"
